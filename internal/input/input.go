@@ -1,4 +1,4 @@
-// Package input implements the upstream input chain without SendInput:
+﻿// Package input implements the upstream input chain without SendInput:
 // hidden desktops have no active input queue, so every action is delivered
 // with PostMessage/SendMessage (PostMessage first, synchronous SendMessage as
 // the fallback). All functions must run on a thread already attached to the
@@ -76,7 +76,7 @@ func Type(hdesk windows.Handle, text string) map[string]any {
 		return map[string]any{"ok": false, "error": "empty text"}
 	}
 	top, target := PickTopAndTargetFast(hdesk)
-	if target != 0 && top != 0 && target != top && win32.GetClassName(target) == "Edit" {
+	if target != 0 && top != 0 && target != top && isTextClass(win32.GetClassName(target)) {
 		if r := SetText(target, text); r["ok"] == true {
 			return map[string]any{"ok": true, "readback": r["readback"], "method": "setwindowtext"}
 		}
@@ -180,7 +180,7 @@ func Keyboard(hdesk windows.Handle, action, text, key string, keys []string, rep
 		if text == "" {
 			return map[string]any{"ok": false, "error": "keyboard type: text required"}
 		}
-		if target != 0 && top != 0 && target != top && win32.GetClassName(target) == "Edit" {
+		if target != 0 && top != 0 && target != top && isTextClass(win32.GetClassName(target)) {
 			if r := SetText(target, text); r["ok"] == true {
 				return map[string]any{"ok": true, "readback": r["readback"], "method": "setwindowtext"}
 			}

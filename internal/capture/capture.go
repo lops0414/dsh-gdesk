@@ -1,4 +1,4 @@
-﻿// Package capture implements the GDI capture pipelines ported from the
+// Package capture implements the GDI capture pipelines ported from the
 // upstream Python sidecar: a display-DC chain for the live desktop, and a
 // PrintWindow composition for per-window rendering.
 package capture
@@ -340,7 +340,7 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool) (rgb []byte, vx, vy,
 			continue
 		}
 		cls := win32.GetClassName(h)
-		if cls == "Progman" || cls == "WorkerW" {
+		if cls == "Progman" || cls == "WorkerW" || winproc.IsHelperClass(cls) {
 			continue
 		}
 		if !fullDesktop && cls == "Shell_TrayWnd" {

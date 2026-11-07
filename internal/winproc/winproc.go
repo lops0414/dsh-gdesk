@@ -208,6 +208,10 @@ func IsHitTestClass(cls string) bool {
 	return !nonAppClasses[cls]
 }
 
+// IsHelperClass reports per-process helper/overlay windows that should be
+// ignored when composing a desktop frame (their PrintWindow result is black).
+func IsHelperClass(cls string) bool { return nonAppClasses[cls] }
+
 // FindFirstWindowOfPID polls a desktop for the first visible, app-sized
 // window owned by pid. Small helper/overlay windows are skipped so the caller
 // gets the real main window.

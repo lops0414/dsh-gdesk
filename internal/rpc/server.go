@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"dsh-vdesktop-go/internal/desktop"
+	"dsh-vdesktop-go/internal/win32"
+	"dsh-vdesktop-go/internal/winproc"
 )
 
 // Standard JSON-RPC / upstream error codes.
@@ -174,7 +176,40 @@ func (s *Server) handlers() map[string]func(map[string]any) (any, error) {
 		"save.file":        s.saveFile,
 		"debug.probe_surface": s.probeSurface,
 		"debug.probe_v2":      s.probeV2,
+		"debug.windows":       s.debugWindows,
 	}
+}
+
+func (s *Server) debugWindows(p map[string]any) (any, error) {
+	name, err := reqString(p, "desktop")
+	if err != nil {
+		return nil, err
+	}
+	sess, err := s.mgr.Ensure(name)
+	if err != nil {
+		return nil, err
+	}
+	wins := []map[string]any{}
+	for _, h := range winproc.DesktopWindows(sess.Desktop()) {
+		_, pid := win32.GetWindowThreadProcessID(h)
+		r, _ := win32.GetWindowRect(h)
+		children := []map[string]any{}
+		for _, c := range win32.EnumChildWindows(h) {
+			children = append(children, map[string]any{
+				"hwnd": int(c), "class": win32.GetClassName(c),
+				"visible": win32.IsWindowVisible(c),
+				"textLen": win32.GetWindowTextLength(c),
+			})
+		}
+		wins = append(wins, map[string]any{
+			"hwnd": int(h), "class": win32.GetClassName(h), "pid": pid,
+			"visible": win32.IsWindowVisible(h),
+			"rect":    []int32{r.Left, r.Top, r.Right, r.Bottom},
+			"title":   win32.GetWindowText(h),
+			"children": children,
+		})
+	}
+	return map[string]any{"desktop": name, "windows": wins}, nil
 }
 
 // ------------------------------------------------------------------ params ---

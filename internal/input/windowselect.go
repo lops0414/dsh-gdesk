@@ -2,12 +2,19 @@ package input
 
 import (
 	"os"
+	"strings"
 
 	"golang.org/x/sys/windows"
 
 	"dsh-vdesktop-go/internal/win32"
 	"dsh-vdesktop-go/internal/winproc"
 )
+
+// isTextClass recognises classic Edit controls and RichEdit variants
+// (RichEditD2DPT is what the Windows 11 Notepad text area uses).
+func isTextClass(cls string) bool {
+	return cls == "Edit" || strings.HasPrefix(cls, "RichEdit")
+}
 
 var targetClassPriority = []string{"Notepad"}
 
@@ -20,7 +27,7 @@ func FindEditChildFast(top uintptr) uintptr {
 		return 0
 	}
 	for _, h := range win32.EnumChildWindows(top) {
-		if win32.GetClassName(h) == "Edit" && win32.IsWindowVisible(h) {
+		if isTextClass(win32.GetClassName(h)) && win32.IsWindowVisible(h) {
 			return h
 		}
 	}
@@ -111,7 +118,7 @@ func EditChildAt(top uintptr, x, y int32) uintptr {
 		return 0
 	}
 	for _, h := range win32.EnumChildWindows(top) {
-		if win32.GetClassName(h) != "Edit" || !win32.IsWindowVisible(h) {
+		if !isTextClass(win32.GetClassName(h)) || !win32.IsWindowVisible(h) {
 			continue
 		}
 		r, ok := win32.GetWindowRect(h)
