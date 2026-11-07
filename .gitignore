@@ -1,0 +1,11 @@
+# 原版参考仓库（只读对照用，不纳入我们的版本库）
+/upstream-dsh-vdesktop/
+
+# 构建产物
+/build/
+/plugin/bin/*.exe
+*.syso
+
+# 本地自测产物
+/.selftest/
+*.log
