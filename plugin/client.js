@@ -539,13 +539,25 @@
           useEffect(() => {
             if (!open) return undefined;
             let cancel = false;
-            probeFrameServer().then((r) => {
-              if (cancel) return;
-              setInfo(r);
-              if (r && r.desktops.length && !desktop) setDesktop(r.desktops[0]);
-            });
+            const refresh = () => {
+              probeFrameServer().then((r) => {
+                if (cancel) return;
+                setInfo(r);
+                setDesktop((current) => {
+                  if (!r || !r.desktops.length) return current;
+                  if (!current || !r.desktops.includes(current)) return r.desktops[0];
+                  return current;
+                });
+              });
+            };
+            refresh();
+            // Desktops are created/closed by agent tools while the panel is
+            // open; poll the list so a new desktop shows up without a manual
+            // refresh.
+            const timer = setInterval(refresh, 3000);
             return () => {
               cancel = true;
+              clearInterval(timer);
             };
           }, [open, reprobe]);
 
