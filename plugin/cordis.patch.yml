@@ -1,0 +1,8 @@
+- insert:
+    - id: vdesktop-go
+      name: dsh-vdesktop-go
+      config:
+        frameHost: 127.0.0.1
+        framePort: 8790
+        framePortMax: 8799
+        callTimeoutMs: 60000

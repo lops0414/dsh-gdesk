@@ -1,0 +1,30 @@
+{
+  "name": "dsh-vdesktop-go",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Run GUI apps on an invisible Win32 virtual desktop, driven by an LLM agent and a DSH web panel. Go sidecar implementation.",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "bin/dshv-desktop.exe"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    },
+    "inject": [
+      "tools"
+    ]
+  }
+}

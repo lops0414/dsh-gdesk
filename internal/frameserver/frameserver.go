@@ -1,0 +1,333 @@
+// Package frameserver is the HTTP frame data plane consumed by the Web panel.
+// It mirrors the upstream endpoint set, headers, CORS reflection and port
+// probing, but now lives in the Go sidecar instead of the Node host.
+package frameserver
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"dsh-vdesktop-go/internal/desktop"
+)
+
+// Options configures the frame server.
+type Options struct {
+	Host       string // "" = all interfaces (upstream parity), "127.0.0.1" = loopback
+	Port       int
+	PortMax    int
+	FrameDir   string
+	MaxLongEdge int
+}
+
+// Server is a running frame data plane.
+type Server struct {
+	srv      *http.Server
+	port     int
+	mgr      *desktop.Manager
+	frameDir string
+	maxEdge  int
+}
+
+var exposeHeaders = strings.Join([]string{
+	"X-Frame-Width", "X-Frame-Height", "X-Source-Width", "X-Source-Height",
+	"X-Channel", "X-Total-Ms", "X-Black", "X-Black-Reason",
+	"X-Cursor-X", "X-Cursor-Y", "X-Cursor-Visible",
+}, ", ")
+
+// Start binds the first free port in [Port, PortMax] and serves in background.
+func Start(opts Options, mgr *desktop.Manager) (*Server, error) {
+	if opts.Port == 0 {
+		opts.Port = 8790
+	}
+	if opts.PortMax == 0 {
+		opts.PortMax = opts.Port + 9
+	}
+	if opts.MaxLongEdge == 0 {
+		opts.MaxLongEdge = 1280
+	}
+	if opts.FrameDir == "" {
+		opts.FrameDir = filepath.Join(os.TempDir(), "dshv", "frames")
+	}
+	if err := os.MkdirAll(opts.FrameDir, 0o755); err != nil {
+		return nil, err
+	}
+	s := &Server{mgr: mgr, frameDir: opts.FrameDir, maxEdge: opts.MaxLongEdge}
+	var ln net.Listener
+	var lastErr error
+	for port := opts.Port; port <= opts.PortMax; port++ {
+		addr := fmt.Sprintf("%s:%d", opts.Host, port)
+		l, err := net.Listen("tcp", addr)
+		if err == nil {
+			ln = l
+			s.port = port
+			break
+		}
+		lastErr = err
+	}
+	if ln == nil {
+		return nil, fmt.Errorf("frame server: ports %d-%d all in use (%v)", opts.Port, opts.PortMax, lastErr)
+	}
+	s.srv = &http.Server{Handler: http.HandlerFunc(s.dispatch), ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		if err := s.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("[dshv] frame server stopped: %v", err)
+		}
+	}()
+	log.Printf("[dshv] frame server listening on %s (all interfaces=%v)", ln.Addr(), opts.Host == "")
+	return s, nil
+}
+
+// Port returns the bound port.
+func (s *Server) Port() int { return s.port }
+
+// Close stops the HTTP server.
+func (s *Server) Close() {
+	if s.srv != nil {
+		_ = s.srv.Close()
+	}
+}
+
+func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if strings.HasPrefix(origin, "http://") || strings.HasPrefix(origin, "https://") {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Expose-Headers", exposeHeaders)
+	}
+}
+
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	s.cors(w, r)
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/desktops":
+		s.handleDesktops(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/frame":
+		s.handleFrame(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/input":
+		s.handleInput(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/processes":
+		s.handleProcesses(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/launch":
+		s.forward("desktop.launch")(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/activate":
+		s.forward("desktop.activate")(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/close_window":
+		s.forward("desktop.close_window")(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/close_desktop":
+		s.forward("desktop.close")(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func readBody(r *http.Request) (map[string]any, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	params := map[string]any{}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return params, nil
+	}
+	if err := json.Unmarshal(body, &params); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
+
+func (s *Server) handleDesktops(w http.ResponseWriter, r *http.Request) {
+	res, err := s.mgr.List()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
+	desktopName := r.URL.Query().Get("desktop")
+	if desktopName == "" {
+		writeJSON(w, 400, map[string]any{"error": "desktop required"})
+		return
+	}
+	slug := sanitize(desktopName)
+	out := filepath.Join(s.frameDir, "vdesk-"+slug+".png")
+	sess, err := s.mgr.Ensure(desktopName)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	cursor := sess.Cursor()
+	fullDesktop := r.URL.Query().Get("channel") != "printwindow"
+	res, err := sess.CaptureShot(out, s.maxEdge, "png", 80, fullDesktop)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	h := w.Header()
+	cursorX := fmt.Sprint(cursor["x"])
+	cursorY := fmt.Sprint(cursor["y"])
+	cursorVis := "0"
+	if v, ok := cursor["visible"].(bool); ok && v {
+		cursorVis = "1"
+	}
+	if res.Black {
+		h.Set("Cache-Control", "no-store")
+		h.Set("X-Black", "1")
+		h.Set("X-Black-Reason", fmt.Sprint(res.BlackInfo["reason"]))
+		h.Set("X-Cursor-X", cursorX)
+		h.Set("X-Cursor-Y", cursorY)
+		h.Set("X-Cursor-Visible", cursorVis)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "no frame on disk"})
+		return
+	}
+	h.Set("Content-Type", "image/png")
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Frame-Width", strconv.Itoa(res.Width))
+	h.Set("X-Frame-Height", strconv.Itoa(res.Height))
+	h.Set("X-Source-Width", strconv.Itoa(res.SourceWidth))
+	h.Set("X-Source-Height", strconv.Itoa(res.SourceHeight))
+	h.Set("X-Channel", res.Channel)
+	h.Set("X-Total-Ms", fmt.Sprint(res.Perf["total_ms"]))
+	h.Set("X-Cursor-X", cursorX)
+	h.Set("X-Cursor-Y", cursorY)
+	h.Set("X-Cursor-Visible", cursorVis)
+	w.WriteHeader(200)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
+	params, err := readBody(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+		return
+	}
+	name, _ := params["desktop"].(string)
+	if name == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "missing desktop"})
+		return
+	}
+	sess, err := s.mgr.Ensure(name)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	res, err := sess.InputEvent(params)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) handleProcesses(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("desktop")
+	if name == "" {
+		writeJSON(w, 400, map[string]any{"error": "desktop required"})
+		return
+	}
+	sess, err := s.mgr.Ensure(name)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	res, err := sess.Processes()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) forward(method string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		params, err := readBody(r)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": "invalid JSON body"})
+			return
+		}
+		name, _ := params["desktop"].(string)
+		if name == "" {
+			name, _ = params["name"].(string)
+		}
+		if name == "" {
+			writeJSON(w, 400, map[string]any{"error": "desktop required"})
+			return
+		}
+		sess, err := s.mgr.Ensure(name)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		var res any
+		switch method {
+		case "desktop.launch":
+			exe, _ := params["exe"].(string)
+			args, _ := params["args"].(string)
+			res, err = sess.Launch(exe, args)
+		case "desktop.activate":
+			res, err = sess.Activate(uintptr(toInt(params["hwnd"])))
+		case "desktop.close_window":
+			res, err = sess.CloseWindow(uintptr(toInt(params["hwnd"])))
+		case "desktop.close":
+			res, err = s.mgr.Close(name)
+		}
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+	}
+}
+
+func toInt(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
+}
+
+func sanitize(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
