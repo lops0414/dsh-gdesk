@@ -4,6 +4,7 @@
 # 鏋勫缓浜х墿
 /build/
 /plugin/bin/
+*.exe~
 *.syso
 
 # 鏈湴鑷祴浜х墿
