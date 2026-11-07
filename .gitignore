@@ -1,11 +1,11 @@
-# 原版参考仓库（只读对照用，不纳入我们的版本库）
+﻿# 鍘熺増鍙傝€冧粨搴擄紙鍙瀵圭収鐢紝涓嶇撼鍏ユ垜浠殑鐗堟湰搴擄級
 /upstream-dsh-vdesktop/
 
-# 构建产物
+# 鏋勫缓浜х墿
 /build/
-/plugin/bin/*.exe
+/plugin/bin/
 *.syso
 
-# 本地自测产物
+# 鏈湴鑷祴浜х墿
 /.selftest/
 *.log
