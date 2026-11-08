@@ -1,4 +1,4 @@
-// Package capture implements the GDI capture pipelines ported from the
+﻿// Package capture implements the GDI capture pipelines ported from the
 // upstream Python sidecar: a display-DC chain for the live desktop, and a
 // PrintWindow composition for per-window rendering.
 package capture
@@ -303,20 +303,23 @@ func sqrt(v float64) float64 {
 // ComposeDesktop renders the desktop's top-level windows (and optionally the
 // wallpaper) into an RGB buffer of the virtual screen. It works from any
 // thread: windows are enumerated through the desktop handle, not EnumWindows.
-func ComposeDesktop(hdesk windows.Handle, fullDesktop bool) (rgb []byte, vx, vy, vw, vh int, perf map[string]int64, err error) {
+func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb []byte, vx, vy, vw, vh int, perf map[string]int64, err error) {
 	t0 := time.Now()
 	perf = map[string]int64{}
 	vx, vy, vw, vh = VirtualScreen()
 	if vw <= 0 || vh <= 0 {
 		return nil, vx, vy, vw, vh, perf, fmt.Errorf("bad virtual screen %d,%d,%d,%d", vx, vy, vw, vh)
 	}
-	canvas, err := newDIB(vw, vh, 32)
+	if outW <= 0 || outH <= 0 {
+		outW, outH = vw, vh
+	}
+	canvas, err := newDIB(outW, outH, 32)
 	if err != nil {
 		return nil, vx, vy, vw, vh, perf, err
 	}
 	defer canvas.cleanup()
 	if fullDesktop {
-		if wp := loadWallpaperBGRA(vw, vh); wp != nil {
+		if wp := loadWallpaperBGRA(outW, outH); wp != nil {
 			copy(canvas.bytes(), wp)
 		}
 	}
@@ -351,8 +354,8 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool) (rgb []byte, vx, vy,
 		}
 		wins = append(wins, win{h, r, cls})
 	}
-	canvasRaw := canvas.bytes()
-	canvasStride := canvas.stride()
+	sx := float64(outW) / float64(vw)
+	sy := float64(outH) / float64(vh)
 	for i := len(wins) - 1; i >= 0; i-- { // enumeration is top->bottom
 		w := wins[i]
 		ww := int(w.rect.Right - w.rect.Left)
@@ -368,37 +371,20 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool) (rgb []byte, vx, vy,
 				win32.ReleaseDC(w.hwnd, src)
 			}
 		}
-		raw := tmp.bytes()
-		pitch := tmp.stride()
-		dx := int(w.rect.Left) - vx
-		dy := int(w.rect.Top) - vy
-		for row := 0; row < wh; row++ {
-			cy := dy + row
-			if cy < 0 || cy >= vh {
-				continue
-			}
-			sx := 0
-			dx0 := dx
-			copyW := ww
-			if dx0 < 0 {
-				sx = -dx0
-				copyW += dx0
-				dx0 = 0
-			}
-			if dx0+copyW > vw {
-				copyW = vw - dx0
-			}
-			if copyW <= 0 {
-				continue
-			}
-			srcStart := row*pitch + sx*4
-			dstStart := cy*canvasStride + dx0*4
-			copy(canvasRaw[dstStart:dstStart+copyW*4], raw[srcStart:srcStart+copyW*4])
+		dx := int(float64(int(w.rect.Left)-vx)*sx + 0.5)
+		dy := int(float64(int(w.rect.Top)-vy)*sy + 0.5)
+		dw := int(float64(ww)*sx + 0.5)
+		dh := int(float64(wh)*sy + 0.5)
+		if dw > 0 && dh > 0 {
+			// Compose scaled directly into the output canvas: this avoids
+			// building a full-resolution canvas and rescaling it every frame.
+			win32.StretchBlt(canvas.dc, int32(dx), int32(dy), int32(dw), int32(dh),
+				tmp.dc, 0, 0, int32(ww), int32(wh), win32.SRCCOPY)
 		}
 		tmp.cleanup()
 	}
 	perf["compose_ms"] = time.Since(t0).Milliseconds()
-	return bgraToRGB(canvasRaw), vx, vy, vw, vh, perf, nil
+	return bgraToRGB(canvas.bytes()), vx, vy, vw, vh, perf, nil
 }
 
 // Shot captures one frame using the PrintWindow composition and encodes it.
@@ -408,19 +394,19 @@ func Shot(hdesk windows.Handle, out string, maxLongEdge int, format string, qual
 	if !fullDesktop {
 		res.Channel = "printwindow"
 	}
-	rgb, vx, vy, vw, vh, perf, err := ComposeDesktop(hdesk, fullDesktop)
+	_, _, vw0, vh0 := VirtualScreen()
+	ow, oh := vw0, vh0
+	scale := 1.0
+	if long := max(vw0, vh0); long > maxLongEdge && maxLongEdge > 0 {
+		scale = float64(maxLongEdge) / float64(long)
+		ow = max(1, int(float64(vw0)*scale+0.5))
+		oh = max(1, int(float64(vh0)*scale+0.5))
+	}
+	rgb, vx, vy, vw, vh, perf, err := ComposeDesktop(hdesk, fullDesktop, ow, oh)
 	if err != nil {
 		return res, err
 	}
 	res.Perf = perf
-	ow, oh := vw, vh
-	scale := 1.0
-	if long := max(vw, vh); long > maxLongEdge && maxLongEdge > 0 {
-		scale = float64(maxLongEdge) / float64(long)
-		ow = max(1, int(float64(vw)*scale+0.5))
-		oh = max(1, int(float64(vh)*scale+0.5))
-		rgb = scaleRGB(rgb, vw, vh, ow, oh)
-	}
 	info := IsBlack(rgb, ow, oh)
 	res.Black = info["black"].(bool)
 	res.BlackInfo = info
@@ -446,7 +432,7 @@ func Zoom(hdesk windows.Handle, out string, region [4]int, scale float64, format
 	if scale > 4.0 {
 		scale = 4.0
 	}
-	rgb, vx, vy, vw, vh, _, err := ComposeDesktop(hdesk, true)
+	rgb, vx, vy, vw, vh, _, err := ComposeDesktop(hdesk, true, 0, 0)
 	if err != nil {
 		return Result{}, err
 	}

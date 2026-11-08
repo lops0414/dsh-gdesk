@@ -9,16 +9,26 @@
   'use strict';
 
   const PORTS = Array.from({ length: 10 }, (_, i) => 8790 + i);
-  const POLL_MS = 200;
+  const POLL_MS = 120;
   const START_MENU_X = 48;
   const START_MENU_Y = 1030;
+
+  // The Desktop app renders the page from the dsh-app:// custom scheme, so a
+  // URL built from location.protocol/hostname would be dsh-app://app:8790 and
+  // never reach Go. Use loopback explicitly unless the page itself was loaded
+  // over http(s).
+  function frameBase(port) {
+    const proto = location.protocol;
+    const host = proto === 'http:' || proto === 'https:' ? location.hostname : '127.0.0.1';
+    return `http://${host}:${port}`;
+  }
 
   async function probeFrameServer() {
     for (const port of PORTS) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 1500);
       try {
-        const r = await fetch(`${location.protocol}//${location.hostname}:${port}/vdesk/desktops`, {
+        const r = await fetch(`${frameBase(port)}/vdesk/desktops`, {
           cache: 'no-store',
           signal: ctrl.signal,
         });
@@ -37,7 +47,9 @@
   class VDesktopPanel {
     constructor(root, opts) {
       this.root = root;
+      this.opts = opts || {};
       this.desktop = opts.desktop;
+      this._failCount = 0;
       this.frameUrl = opts.frameUrl;
       this.inputUrl = opts.inputUrl;
       this.scaleMode = opts.scaleMode || 'contain';
@@ -51,6 +63,7 @@
       this.cursorY = -1;
       this.cursorVisible = false;
       this.lastOkTs = 0;
+      this._lastMove = 0;
       this._busy = false;
       this._build();
     }
@@ -64,39 +77,50 @@
 
     _build() {
       this.root.innerHTML = '';
-      this.root.style.cssText = 'position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:#111;overflow:hidden';
+      this.root.style.cssText = 'position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);overflow:hidden';
 
-      const header = this._el('div', 'display:flex;gap:6px;align-items:center;padding:4px 6px;background:#1b1b1b;border-bottom:1px solid #333;color:#ddd;font:12px system-ui;flex:0 0 auto');
-      this.select = this._el('select', 'background:#222;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 4px');
+      const header = this._el('div', 'display:flex;gap:6px;align-items:center;padding:6px 10px;background:var(--dsw-alias-bg-layer-1);border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);font:12px system-ui;flex:0 0 auto;user-select:none');
+      header.setAttribute('data-drag', '1');
+      this.select = this._el('select', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 4px');
       this.select.onchange = () => {
         this.desktop = this.select.value;
         this.status('桌面 ' + this.desktop);
       };
-      this.refreshBtn = this._el('button', 'background:#333;color:#eee;border:1px solid #444;border-radius:3px;padding:2px 8px;cursor:pointer', '⟳');
+      this.refreshBtn = this._el('button', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 8px;cursor:pointer', '⟳');
       this.refreshBtn.title = '刷新桌面列表';
       this.refreshBtn.onclick = () => this.refreshDesktops();
       this.spacer = this._el('span', 'flex:1');
-      this.closeBtn = this._el('button', 'background:#333;color:#eee;border:1px solid #444;border-radius:3px;padding:2px 8px;cursor:pointer', '关闭桌面');
+      this.closeBtn = this._el('button', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 8px;cursor:pointer', '关闭桌面');
       this.closeBtn.onclick = () => this.closeDesktop();
-      header.append(this.select, this.refreshBtn, this.spacer, this.closeBtn);
+      this.hideBtn = this._el('button', 'background:transparent;border:none;color:#999;cursor:pointer;font:13px system-ui;padding:2px 6px', '✕');
+      this.hideBtn.title = '收起面板';
+      this.hideBtn.onclick = () => {
+        if (typeof this.opts.onClose === 'function') this.opts.onClose();
+      };
+      header.append(this.select, this.refreshBtn, this.spacer, this.closeBtn, this.hideBtn);
 
       const stage = this._el('div', 'position:relative;flex:1 1 auto;min-height:0;overflow:hidden');
       this.canvas = this._el('canvas', 'position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair');
       this.canvas.addEventListener('click', (ev) => this._onClick(ev));
+      this.canvas.addEventListener('mousemove', (ev) => this._onMove(ev));
+      this.canvas.addEventListener('mouseleave', () => {
+        this.cursorVisible = false;
+        this._redraw();
+      });
       stage.appendChild(this.canvas);
       this.stage = stage;
 
-      this.startMenu = this._el('div', 'position:absolute;left:8px;bottom:8px;width:260px;max-height:70%;overflow:auto;background:#1c1c1c;border:1px solid #444;border-radius:4px;box-shadow:0 6px 20px rgba(0,0,0,.6);display:none;z-index:5;padding:4px');
+      this.startMenu = this._el('div', 'position:absolute;left:8px;bottom:8px;width:260px;max-height:70%;overflow:auto;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.35);display:none;z-index:5;padding:4px');
       stage.appendChild(this.startMenu);
 
-      this.statusBar = this._el('div', 'display:flex;gap:10px;align-items:center;padding:2px 8px;background:#161616;border-top:1px solid #2a2a2a;color:#888;font:11px system-ui;flex:0 0 auto');
+      this.statusBar = this._el('div', 'display:flex;gap:10px;align-items:center;padding:2px 8px;background:var(--dsw-alias-bg-layer-1);border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);font:11px system-ui;flex:0 0 auto');
       this.frameStatus = this._el('span', '', '帧 —');
       this.inputStatus = this._el('span', '', '');
       this.lagDot = this._el('span', 'width:8px;height:8px;border-radius:50%;background:#666;display:inline-block');
       this.statusBar.append(this.frameStatus, this.inputStatus, this.spacer.cloneNode(false), this.lagDot);
 
-      const bar = this._el('div', 'display:flex;gap:6px;align-items:center;padding:6px 8px;background:#1a1a1a;border-top:1px solid #2a2a2a;flex:0 0 auto');
-      this.input = this._el('input', 'flex:1 1 auto;min-width:0;background:#0f0f0f;color:#e0e0e0;border:1px solid #333;border-radius:3px;padding:4px 8px;font:13px system-ui;outline:none');
+      const bar = this._el('div', 'display:flex;gap:6px;align-items:center;padding:6px 8px;background:var(--dsw-alias-bg-layer-1);border-top:1px solid var(--dsw-alias-border-l1);flex:0 0 auto');
+      this.input = this._el('input', 'flex:1 1 auto;min-width:0;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:4px 8px;font:13px system-ui;outline:none');
       this.input.type = 'text';
       this.input.placeholder = '输入到虚拟桌面（Enter 发送）';
       this.input.addEventListener('keydown', (e) => {
@@ -112,7 +136,7 @@
       this.appendBox.checked = true;
       const appendLabel = this._el('label', 'display:flex;align-items:center;gap:4px;color:#b0b0b0;font:12px system-ui;cursor:pointer');
       appendLabel.append(this.appendBox, this._el('span', '', '追加'));
-      this.sendBtn = this._el('button', 'background:#2a4d7a;color:#fff;border:none;border-radius:3px;padding:4px 12px;cursor:pointer;font:13px system-ui', '发送');
+      this.sendBtn = this._el('button', 'background:var(--dsw-alias-brand-primary);color:#fff;border:none;border-radius:6px;padding:4px 12px;cursor:pointer;font:13px system-ui', '发送');
       this.sendBtn.onclick = () => this.sendInput();
       bar.append(this.input, appendLabel, this.sendBtn);
 
@@ -185,14 +209,16 @@
       if (this._busy) return;
       this._busy = true;
       try {
-        const url = `${this.frameUrl}?desktop=${encodeURIComponent(this.desktop)}&channel=desktop&t=${Date.now()}`;
+        const url = `${this.frameUrl}?desktop=${encodeURIComponent(this.desktop)}&channel=desktop&fmt=jpeg&q=70&t=${Date.now()}`;
         const resp = await fetch(url, { cache: 'no-store' });
         if (resp.status === 204) {
+          this._failCount = (this._failCount || 0) + 1;
           this.status('204 视觉不可用');
           this._markUnavailable();
           return;
         }
         if (!resp.ok) {
+          this._failCount = (this._failCount || 0) + 1;
           this.status(`帧错误 HTTP ${resp.status}`);
           this._markUnavailable();
           return;
@@ -214,6 +240,7 @@
         const bmp = await this._decode(blob);
         if (this.bitmap && this.bitmap.close) this.bitmap.close();
         this.bitmap = bmp;
+        this._failCount = 0;
         this.lastOkTs = Date.now();
         this.status(`帧 OK ${this.frameW}x${this.frameH}`);
         this._draw();
@@ -312,6 +339,9 @@
     }
 
     _markUnavailable() {
+      // A single failed/black frame must not blank the surface: keep showing
+      // the last good frame until the failure persists (avoids flicker).
+      if (this.bitmap && (this._failCount || 0) < 8) return;
       this.bitmap = null;
       this._syncCanvas();
       const dpr = window.devicePixelRatio || 1;
@@ -325,6 +355,46 @@
 
     _redraw() {
       if (this.bitmap) this._draw();
+    }
+
+    _framePoint(ev) {
+      const rect = this.canvas.getBoundingClientRect();
+      const { scale, ox, oy } = this._scaleOffset();
+      let fx = (ev.clientX - rect.left - ox) / scale;
+      let fy = (ev.clientY - rect.top - oy) / scale;
+      fx = Math.max(0, Math.min(this.frameW - 1, fx));
+      fy = Math.max(0, Math.min(this.frameH - 1, fy));
+      return { fx, fy };
+    }
+
+    _postInput(payload) {
+      return fetch(this.inputUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    _onMove(ev) {
+      if (!this.frameW || !this.frameH) return;
+      const { fx, fy } = this._framePoint(ev);
+      this.cursorX = Math.round((fx * (this.srcW || this.frameW)) / (this.frameW || 1));
+      this.cursorY = Math.round((fy * (this.srcH || this.frameH)) / (this.frameH || 1));
+      this.cursorVisible = true;
+      this._redraw();
+      const now = performance.now();
+      if (now - this._lastMove < 50) return;
+      this._lastMove = now;
+      this._postInput({
+        desktop: this.desktop,
+        kind: 'move',
+        x: Math.round(fx),
+        y: Math.round(fy),
+        frameWidth: this.frameW,
+        frameHeight: this.frameH,
+        srcWidth: this.srcW,
+        srcHeight: this.srcH,
+      }).catch(() => {});
     }
 
     _onClick(ev) {
@@ -359,11 +429,7 @@
         srcHeight: this.srcH,
       };
       if (ev.button === 2) payload.button = 'right';
-      fetch(this.inputUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }).catch(() => {});
+      this._postInput(payload).catch(() => {});
     }
 
     async sendInput() {
@@ -416,9 +482,9 @@
     }
 
     _menuItem(label, onClick) {
-      const b = this._el('div', 'padding:6px 10px;cursor:pointer;border-radius:3px;color:#ddd;font:12px system-ui');
+      const b = this._el('div', 'padding:6px 10px;cursor:pointer;border-radius:6px;color:var(--dsw-alias-label-primary);font:12px system-ui');
       b.textContent = label;
-      b.onmouseenter = () => (b.style.background = '#2f5f9f');
+      b.onmouseenter = () => (b.style.background = 'var(--dsw-alias-bg-layer-2)');
       b.onmouseleave = () => (b.style.background = '');
       b.onclick = (ev) => {
         ev.stopPropagation();
@@ -456,7 +522,7 @@
           return;
         }
         for (const p of procs) {
-          const row = this._el('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;cursor:pointer;border-radius:3px;color:#ddd;font:12px system-ui');
+          const row = this._el('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;cursor:pointer;border-radius:6px;color:var(--dsw-alias-label-primary);font:12px system-ui');
           const name = this._el('span', 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap');
           name.textContent = (p.title || p.class || '(无标题)') + (p.iconic ? ' [最小化]' : '');
           const x = this._el('span', 'padding:2px 6px;border-radius:3px;color:#ccc;font-weight:bold;cursor:pointer', '×');
@@ -465,7 +531,7 @@
             this._closeWindow(p.hwnd);
           };
           row.append(name, x);
-          row.onmouseenter = () => (row.style.background = '#2f5f9f');
+          row.onmouseenter = () => (row.style.background = 'var(--dsw-alias-bg-layer-2)');
           row.onmouseleave = () => (row.style.background = '');
           row.onclick = () => this._activate(p.hwnd);
           list.appendChild(row);
@@ -514,6 +580,14 @@
     }
   }
 
+  // Shared launcher/panel state. The launcher lives in the composer tool row,
+// the panel is portaled to <body> so the docked composer cannot clip it.
+  const vdeskStore = { open: false, info: null, desktop: '', dismissed: false, listeners: new Set() };
+  function vdeskSet(patch) {
+    Object.assign(vdeskStore, patch);
+    for (const fn of vdeskStore.listeners) fn();
+  }
+
   function install(loader) {
     loader.load({
       id: 'dsh-vdesktop-go',
@@ -523,6 +597,326 @@
         const useState = React.useState;
         const useEffect = React.useEffect;
         const useRef = React.useRef;
+        let ReactDOM = null;
+        try {
+          ReactDOM = require('react-dom');
+        } catch {
+          ReactDOM = null;
+        }
+
+        function useVdesk() {
+          const [, force] = useState(0);
+          useEffect(() => {
+            const fn = () => force((x) => x + 1);
+            vdeskStore.listeners.add(fn);
+            return () => vdeskStore.listeners.delete(fn);
+          }, []);
+          return vdeskStore;
+        }
+
+        const launcherStyle = {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 6,
+          height: 28,
+          padding: '0 10px',
+          margin: '0 2px',
+          border: '1px solid var(--dsw-alias-border-l1)',
+          borderRadius: 8,
+          background: 'transparent',
+          color: 'var(--dsw-alias-label-secondary)',
+          font: '12px/1 system-ui, sans-serif',
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        };
+
+        // Compact launcher registered in the composer tool row, immediately
+        // after the permission control.
+        function VDeskLauncher() {
+          const s = useVdesk();
+          return h(
+            'button',
+            {
+              type: 'button',
+              title: s.open ? '收起虚拟桌面面板' : '打开虚拟桌面面板',
+              'aria-pressed': s.open,
+              onClick: () => {
+                const next = !s.open;
+                vdeskSet({ open: next, dismissed: !next });
+              },
+              onMouseEnter: (e) => {
+                e.currentTarget.style.background = 'var(--dsw-alias-bg-layer-2)';
+                e.currentTarget.style.color = 'var(--dsw-alias-label-primary)';
+              },
+              onMouseLeave: (e) => {
+                e.currentTarget.style.background = 'transparent';
+                e.currentTarget.style.color = 'var(--dsw-alias-label-secondary)';
+              },
+              style: launcherStyle,
+            },
+            h(
+              'svg',
+              {
+                width: 16,
+                height: 16,
+                viewBox: '0 0 16 16',
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 1.4,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+                'aria-hidden': true,
+              },
+              h('rect', { x: 1.5, y: 2.5, width: 13, height: 9, rx: 1.5 }),
+              h('path', { d: 'M5.5 14.5h5M8 11.5v3' }),
+            ),
+            h('span', null, '虚拟桌面'),
+            h(
+              'svg',
+              {
+                width: 12,
+                height: 12,
+                viewBox: '0 0 12 12',
+                fill: 'none',
+                stroke: 'currentColor',
+                strokeWidth: 1.4,
+                strokeLinecap: 'round',
+                strokeLinejoin: 'round',
+                'aria-hidden': true,
+              },
+              s.open ? h('path', { d: 'M2.5 4.5 6 8l3.5-3.5' }) : h('path', { d: 'M2.5 7.5 6 4l3.5 3.5' }),
+            ),
+          );
+        }
+
+        // Panel host: discovers desktops, auto-opens when one appears, and
+        // portals the fixed panel to <body>.
+        function VDeskHost() {
+          const s = useVdesk();
+          const panelRef = useRef(null);
+          const stageRef = useRef(null);
+
+          // A <dialog> lives in the browser top layer, so no transformed or
+          // overflow-hidden slot container can clip it. show() is non-modal:
+          // the page behind stays interactive.
+          useEffect(() => {
+            const d = panelRef.current;
+            if (!d) return;
+            if (s.open) {
+              if (!d.open) {
+                try {
+                  d.show();
+                } catch {
+                  d.setAttribute('open', '');
+                }
+              }
+            } else if (d.open) {
+              d.close();
+            }
+          }, [s.open]);
+
+          useEffect(() => {
+            let cancel = false;
+            const tick = () => {
+              probeFrameServer().then((r) => {
+                if (cancel || !r) return;
+                const prev = vdeskStore.info;
+                const changed =
+                  !prev ||
+                  prev.port !== r.port ||
+                  prev.desktops.join('|') !== r.desktops.join('|');
+                // Identity-stable info: replacing it every poll would re-run
+                // the panel effect below and remount the panel (white flash).
+                if (changed) vdeskSet({ info: r });
+                if (!r.desktops.length) return;
+                const current = vdeskStore.desktop;
+                const next = current && r.desktops.includes(current) ? current : r.desktops[0];
+                if (next !== current) vdeskSet({ desktop: next });
+                if (!vdeskStore.open && !vdeskStore.dismissed) vdeskSet({ open: true });
+              });
+            };
+            tick();
+            const timer = setInterval(tick, 3000);
+            return () => {
+              cancel = true;
+              clearInterval(timer);
+            };
+          }, [s.open, s.dismissed]);
+
+          useEffect(() => {
+            if (!s.open || !s.info || !s.desktop) return undefined;
+            const el = stageRef.current;
+            if (!el) return undefined;
+            const base = frameBase(s.info.port);
+            const panel = new VDesktopPanel(el, {
+              desktop: s.desktop,
+              frameUrl: `${base}/vdesk/frame`,
+              inputUrl: `${base}/vdesk/input`,
+              scaleMode: 'contain',
+              onClose: () => vdeskSet({ open: false, dismissed: true }),
+            });
+            panel.start();
+            return () => panel.destroy();
+          }, [s.open, s.info && s.info.port, s.desktop]);
+
+          useEffect(() => {
+            if (!s.open) return undefined;
+            const d = panelRef.current;
+            if (!d) return undefined;
+            const header = d.querySelector('[data-drag]');
+            const handle = d.querySelector('[data-resize]');
+            let drag = null;
+            let resize = null;
+            const hDown = (e) => {
+              if (e.target.closest('button,select,input,a')) return;
+              const r = d.getBoundingClientRect();
+              drag = { sx: e.clientX, sy: e.clientY, left: r.left, top: r.top };
+              d.style.left = `${r.left}px`;
+              d.style.top = `${r.top}px`;
+              d.style.right = 'auto';
+              d.style.bottom = 'auto';
+              try {
+                header.setPointerCapture(e.pointerId);
+              } catch {}
+              e.preventDefault();
+            };
+            const hMove = (e) => {
+              if (!drag) return;
+              const nx = Math.max(0, Math.min(window.innerWidth - 80, drag.left + e.clientX - drag.sx));
+              const ny = Math.max(0, Math.min(window.innerHeight - 60, drag.top + e.clientY - drag.sy));
+              d.style.left = `${nx}px`;
+              d.style.top = `${ny}px`;
+            };
+            const hUp = (e) => {
+              drag = null;
+              try {
+                header.releasePointerCapture(e.pointerId);
+              } catch {}
+            };
+            const rDown = (e) => {
+              resize = { sx: e.clientX, sy: e.clientY, w: d.offsetWidth, h: d.offsetHeight };
+              try {
+                handle.setPointerCapture(e.pointerId);
+              } catch {}
+              e.preventDefault();
+              e.stopPropagation();
+            };
+            const rMove = (e) => {
+              if (!resize) return;
+              const w = Math.max(420, Math.min(resize.w + e.clientX - resize.sx, window.innerWidth - 16));
+              const hh = Math.max(280, Math.min(resize.h + e.clientY - resize.sy, window.innerHeight - 16));
+              d.style.width = `${w}px`;
+              d.style.height = `${hh}px`;
+            };
+            const rUp = (e) => {
+              resize = null;
+              try {
+                handle.releasePointerCapture(e.pointerId);
+              } catch {}
+            };
+            if (header) {
+              header.addEventListener('pointerdown', hDown);
+              header.addEventListener('pointermove', hMove);
+              header.addEventListener('pointerup', hUp);
+              header.addEventListener('pointercancel', hUp);
+            }
+            if (handle) {
+              handle.addEventListener('pointerdown', rDown);
+              handle.addEventListener('pointermove', rMove);
+              handle.addEventListener('pointerup', rUp);
+              handle.addEventListener('pointercancel', rUp);
+            }
+            return () => {
+              if (header) {
+                header.removeEventListener('pointerdown', hDown);
+                header.removeEventListener('pointermove', hMove);
+                header.removeEventListener('pointerup', hUp);
+                header.removeEventListener('pointercancel', hUp);
+              }
+              if (handle) {
+                handle.removeEventListener('pointerdown', rDown);
+                handle.removeEventListener('pointermove', rMove);
+                handle.removeEventListener('pointerup', rUp);
+                handle.removeEventListener('pointercancel', rUp);
+              }
+            };
+          }, [s.open, s.desktop]);
+
+          const tree = h(
+            'dialog',
+            {
+              ref: panelRef,
+              className: 'vdesk-dialog',
+              onCancel: (e) => {
+                e.preventDefault();
+                vdeskSet({ open: false, dismissed: true });
+              },
+              style: {
+                padding: 0,
+                margin: 0,
+                position: 'fixed',
+                right: 24,
+                top: 64,
+                left: 'auto',
+                bottom: 'auto',
+                width: 'min(760px, calc(100vw - 48px))',
+                height: 'min(560px, calc(100vh - 190px))',
+                overflow: 'hidden',
+                border: '1px solid var(--dsw-alias-border-l1)',
+                borderRadius: 12,
+                background: 'var(--dsw-alias-bg-overlay)',
+                color: 'var(--dsw-alias-label-primary)',
+                boxShadow: '0 16px 48px rgba(0,0,0,0.35)',
+                zIndex: 2147483647,
+              },
+            },
+            h('style', null, '.vdesk-dialog::backdrop{background:transparent}'),
+            h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  width: '100%',
+                  height: '100%',
+                  position: 'relative',
+                  overflow: 'hidden',
+                },
+              },
+              h('div', {
+                ref: stageRef,
+                style: {
+                  flex: 1,
+                  minHeight: 0,
+                  minWidth: 0,
+                  position: 'relative',
+                  display: 'flex',
+                  background: '#000',
+                },
+              }),
+              h('div', {
+                'data-resize': '1',
+                style: {
+                  position: 'absolute',
+                  right: 2,
+                  bottom: 2,
+                  width: 16,
+                  height: 16,
+                  cursor: 'nwse-resize',
+                  pointerEvents: 'auto',
+                  zIndex: 2147483647,
+                  opacity: 0.75,
+                  borderBottomRightRadius: 9,
+                  background:
+                    'repeating-linear-gradient(135deg, transparent 0 3px, var(--dsw-alias-border-l2) 3px 4px)',
+                },
+              }),
+            ),
+          );
+          return ReactDOM && typeof ReactDOM.createPortal === 'function'
+            ? ReactDOM.createPortal(tree, document.body)
+            : tree;
+        }
 
         function Overlay(props) {
           const t = props && typeof props.t === 'function'
@@ -565,7 +959,7 @@
             if (!open || !info || !desktop) return undefined;
             const el = stageRef.current;
             if (!el) return undefined;
-            const base = `${location.protocol}//${location.hostname}:${info.port}`;
+            const base = frameBase(info.port);
             const panel = new VDesktopPanel(el, {
               desktop,
               frameUrl: `${base}/vdesk/frame`,
@@ -748,8 +1142,17 @@
                 en: { toggle: 'Virtual Desktop', noDesktop: '(no virtual desktop; create one via vdesk_desktop_create)' },
               }),
             );
+            ctx.slots.inject('conversation.input.left', () =>
+              ctx.slots.register(
+                { name: 'conversation.input.left', id: 'dsh-vdesktop-launcher', order: 10, locale: 'vdesktop-go' },
+                VDeskLauncher,
+              ),
+            );
             ctx.slots.inject('shell.overlay', () =>
-              ctx.slots.register({ name: 'shell.overlay', id: 'dsh-vdesktop-go', locale: 'vdesktop-go' }, Overlay),
+              ctx.slots.register(
+                { name: 'shell.overlay', id: 'dsh-vdesktop-host', locale: 'vdesktop-go' },
+                VDeskHost,
+              ),
             );
           },
         };

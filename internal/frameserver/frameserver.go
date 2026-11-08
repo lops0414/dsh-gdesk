@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dsh-vdesktop-go/internal/desktop"
@@ -35,6 +36,7 @@ type Server struct {
 	mgr      *desktop.Manager
 	frameDir string
 	maxEdge  int
+	captureMu sync.Mutex
 }
 
 var exposeHeaders = strings.Join([]string{
@@ -98,10 +100,13 @@ func (s *Server) Close() {
 
 func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
-	if strings.HasPrefix(origin, "http://") || strings.HasPrefix(origin, "https://") {
+	// The DSH Desktop app serves its page from the dsh-app:// custom scheme,
+	// so reflecting only http(s) origins would block the panel's fetch.
+	if origin != "" {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Expose-Headers", exposeHeaders)
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 	}
 }
 
@@ -111,6 +116,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		w.Header().Set("Access-Control-Max-Age", "600")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -173,7 +179,18 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := sanitize(desktopName)
-	out := filepath.Join(s.frameDir, "vdesk-"+slug+".png")
+	format := "png"
+	ext := ".png"
+	if f := r.URL.Query().Get("fmt"); f == "jpeg" || f == "jpg" {
+		format, ext = "jpeg", ".jpg"
+	}
+	quality := 78
+	if q := r.URL.Query().Get("q"); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n >= 1 && n <= 100 {
+			quality = n
+		}
+	}
+	out := filepath.Join(s.frameDir, "vdesk-"+slug+ext)
 	sess, err := s.mgr.Ensure(desktopName)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
@@ -181,7 +198,15 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 	}
 	cursor := sess.Cursor()
 	fullDesktop := r.URL.Query().Get("channel") != "printwindow"
-	res, err := sess.CaptureShot(out, s.maxEdge, "png", 80, fullDesktop)
+	// Capture writes a shared file per desktop; serialize so two clients cannot
+	// read a half-written frame.
+	s.captureMu.Lock()
+	res, err := sess.CaptureShot(out, s.maxEdge, format, quality, fullDesktop)
+	var data []byte
+	if err == nil {
+		data, err = os.ReadFile(out)
+	}
+	s.captureMu.Unlock()
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -203,12 +228,11 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	data, err := os.ReadFile(out)
-	if err != nil {
+	if len(data) == 0 {
 		writeJSON(w, 500, map[string]any{"error": "no frame on disk"})
 		return
 	}
-	h.Set("Content-Type", "image/png")
+	h.Set("Content-Type", "image/"+format)
 	h.Set("Content-Length", strconv.Itoa(len(data)))
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Frame-Width", strconv.Itoa(res.Width))

@@ -8,5 +8,6 @@
 *.syso
 
 # 鏈湴鑷祴浜х墿
+/record/
 /.selftest/
 *.log

@@ -1,4 +1,4 @@
-﻿// Package input implements the upstream input chain without SendInput:
+// Package input implements the upstream input chain without SendInput:
 // hidden desktops have no active input queue, so every action is delivered
 // with PostMessage/SendMessage (PostMessage first, synchronous SendMessage as
 // the fallback). All functions must run on a thread already attached to the
@@ -138,7 +138,9 @@ func clickChain(x, y int32, top, target uintptr, button string, double bool) map
 	pt := win32.POINT{X: x, Y: y}
 	win32.ScreenToClient(target, &pt)
 	lp := makeLParam(pt.X, pt.Y)
-	win32.SetCursorPos(x, y)
+	// Never SetCursorPos here: without a thread attached to the hidden
+	// desktop it would move the user's real cursor and yank the pointer out
+	// of the panel. The virtual cursor is tracked in lastCursor instead.
 	SetLastCursor(x, y)
 
 	down, up, mk := uint32(win32.WMLButtonDown), uint32(win32.WMLButtonUp), uintptr(win32.MKLButton)
@@ -291,7 +293,6 @@ func mouseChain(top, target uintptr, action string, x, y, x2, y2, steps, delta i
 	lp := makeLParam(pt.X, pt.Y)
 	switch action {
 	case "move":
-		win32.SetCursorPos(x, y)
 		SetLastCursor(x, y)
 		win32.PostMessage(target, win32.WMMouseMove, 0, lp)
 	case "click", "double_click", "right_click", "middle_click":
@@ -356,6 +357,8 @@ func InputEvent(hdesk windows.Handle, params map[string]any, desktop string, lau
 	switch kind {
 	case "click":
 		return eventClick(hdesk, params, desktop, launch)
+	case "move":
+		return eventMove(hdesk, params)
 	case "type":
 		text, _ := params["text"].(string)
 		return Type(hdesk, text)
@@ -363,6 +366,44 @@ func InputEvent(hdesk windows.Handle, params map[string]any, desktop string, lau
 		return ReadTextTarget(hdesk)
 	}
 	return map[string]any{"ok": false, "error": "unsupported kind: " + kind}
+}
+
+func eventMove(hdesk windows.Handle, params map[string]any) map[string]any {
+	fx := num(params["x"])
+	fy := num(params["y"])
+	fw := num(params["frameWidth"])
+	fh := num(params["frameHeight"])
+	if fw <= 0 || fh <= 0 {
+		return map[string]any{"ok": false, "error": "frameWidth/frameHeight required"}
+	}
+	sw := num(params["srcWidth"])
+	sh := num(params["srcHeight"])
+	if sw <= 0 {
+		sw = fw
+	}
+	if sh <= 0 {
+		sh = fh
+	}
+	srcX := int32(fx*sw/fw + 0.5)
+	srcY := int32(fy*sh/fh + 0.5)
+	SetLastCursor(srcX, srcY)
+	var top, target uintptr
+	if hit := HitTestWindow(hdesk, srcX, srcY); hit != 0 {
+		top = hit
+		target = ClickTargetFor(hit, srcX, srcY)
+	} else {
+		top, target = PickTopAndTargetFast(hdesk)
+	}
+	if target == 0 {
+		target = top
+	}
+	if target != 0 {
+		pt := win32.POINT{X: srcX, Y: srcY}
+		win32.ScreenToClient(target, &pt)
+		win32.PostMessage(target, win32.WMMouseMove, 0, makeLParam(pt.X, pt.Y))
+	}
+	return map[string]any{"ok": true, "method": "postmessage",
+		"deskX": srcX, "deskY": srcY, "hwnd": int(target)}
 }
 
 func eventClick(hdesk windows.Handle, params map[string]any, desktop string, launch Launcher) map[string]any {
@@ -387,7 +428,6 @@ func eventClick(hdesk windows.Handle, params map[string]any, desktop string, lau
 	if button == "" {
 		button = "left"
 	}
-	win32.SetCursorPos(srcX, srcY)
 	SetLastCursor(srcX, srcY)
 
 	var top, target uintptr

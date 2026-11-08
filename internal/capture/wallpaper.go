@@ -1,22 +1,47 @@
 package capture
 
 import (
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/windows/registry"
+)
+
+var (
+	wpMu       sync.Mutex
+	wpCacheKey string
+	wpCache    []byte
 )
 
 // loadWallpaperBGRA renders the user's wallpaper into a vw*vh BGRA buffer.
 // Upstream needs Pillow for this; Go's standard decoders remove that
 // dependency while keeping the same WallpaperStyle semantics (3 = fit with
 // letterboxing, everything else = fill/crop).
+//
+// The decoded/scaled wallpaper is cached: decoding a JPEG and resizing it on
+// every frame dominated the frame time.
 func loadWallpaperBGRA(vw, vh int) []byte {
 	wp, style := readWallpaperSetting()
+	key := fmt.Sprintf("%dx%d|%s|%s", vw, vh, wp, style)
+	wpMu.Lock()
+	defer wpMu.Unlock()
+	if key == wpCacheKey {
+		return wpCache
+	}
+	data := renderWallpaperFile(vw, vh, wp, style)
+	if data != nil {
+		wpCacheKey, wpCache = key, data
+	}
+	return data
+}
+
+func renderWallpaperFile(vw, vh int, wp, style string) []byte {
 	candidates := []string{}
 	if wp != "" {
 		candidates = append(candidates, wp)
