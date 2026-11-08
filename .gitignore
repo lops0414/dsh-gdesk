@@ -1,13 +1,13 @@
-﻿# 鍘熺増鍙傝€冧粨搴擄紙鍙瀵圭収鐢紝涓嶇撼鍏ユ垜浠殑鐗堟湰搴擄級
+# 原版参考仓库（只读对照用，不纳入版本库）
 /upstream-dsh-vdesktop/
 
-# 鏋勫缓浜х墿
+# 构建产物
 /build/
 /plugin/bin/
 *.exe~
 *.syso
 
-# 鏈湴鑷祴浜х墿
+# 本地自测产物与录屏
 /record/
 /.selftest/
 *.log
