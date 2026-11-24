@@ -65,7 +65,7 @@ node scripts\smoke.mjs
 # Windows 11 记事本 100 汉字（6 项）
 node scripts\notepad-test.mjs
 
-# 单实例锁 + /vdesk/version 握手（9 项）
+# 单实例锁 + /vdesk/version 握手（10 项）
 node scripts\instance-test.mjs
 
 # 面板端口选择算法（7 项，Node 里跑真实的 client.js 探测逻辑）
