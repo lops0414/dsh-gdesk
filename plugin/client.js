@@ -135,6 +135,12 @@
       this.select.onchange = () => {
         this.desktop = this.select.value;
         this.status('桌面 ' + this.desktop);
+        // The stream URL carries the desktop; reconnect for the new target.
+        if (this.ws) {
+          try {
+            this.ws.close();
+          } catch {}
+        }
       };
       this.refreshBtn = this._el('button', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 8px;cursor:pointer', '⟳');
       this.refreshBtn.title = '刷新桌面列表';
@@ -201,6 +207,15 @@
       this.frameStatus.textContent = msg;
     }
 
+    // The stream can deliver 60 frames/s; repainting the status text that often
+    // would force layout every frame. Throttle it.
+    _streamStatus(msg) {
+      const now = Date.now();
+      if (now - (this._statusAt || 0) < 300) return;
+      this._statusAt = now;
+      this.frameStatus.textContent = msg;
+    }
+
     // Build badge: which build/port the canvas is actually talking to, plus a
     // visible warning when several sidecars answer (stale-binary hazard).
     _showIdentity() {
@@ -241,11 +256,17 @@
       if (this.running) return;
       this.running = true;
       void this.refreshDesktops();
-      void this._loop();
+      this._startStream();
     }
 
     stop() {
       this.running = false;
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch {}
+        this.ws = null;
+      }
     }
 
     destroy() {
@@ -257,8 +278,114 @@
       this.root.innerHTML = '';
     }
 
-    async _loop() {
-      while (this.running) {
+    _streamUrl() {
+      const base = this.frameUrl.replace('http://', 'ws://').replace('/vdesk/frame', '/vdesk/stream');
+      return `${base}?desktop=${encodeURIComponent(this.desktop)}&fmt=jpeg&q=70&w=1280&fps=60`;
+    }
+
+    // WebSocket push: the server sends the latest frame as fast as it changes,
+    // so there is no request round-trip per frame and stale frames are dropped
+    // server-side. Falls back to HTTP polling for sidecars without /vdesk/stream.
+    _startStream() {
+      if (!this.running) return;
+      let ws;
+      try {
+        ws = new WebSocket(this._streamUrl());
+      } catch {
+        this._httpLoop();
+        return;
+      }
+      this.ws = ws;
+      this._streamReceived = 0;
+      this._streamOpened = false;
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        this._streamOpened = true;
+        this.status('流已连接');
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) this._onStreamFrame(ev.data);
+      };
+      ws.onerror = () => {};
+      ws.onclose = () => {
+        this.ws = null;
+        if (!this.running) return;
+        if (this._streamOpened) {
+          // Network hiccup or desktop closed: reconnect shortly.
+          setTimeout(() => this._startStream(), 500);
+        } else {
+          this._httpLoop();
+        }
+      };
+    }
+
+    _onStreamFrame(buf) {
+      if (buf.byteLength < 26) return;
+      const dv = new DataView(buf);
+      if (dv.getUint8(0) !== 0x56 || dv.getUint8(1) !== 0x44) return;
+      const flags = dv.getUint8(3);
+      const w = dv.getUint16(4, true);
+      const h = dv.getUint16(6, true);
+      const srcW = dv.getUint16(8, true);
+      const srcH = dv.getUint16(10, true);
+      const cx = dv.getInt16(12, true);
+      const cy = dv.getInt16(14, true);
+      const totalMs = dv.getUint16(16, true);
+      this._streamReceived++;
+      if (flags & 1) {
+        this._failCount = (this._failCount || 0) + 1;
+        this.status('204 视觉不可用');
+        this._markUnavailable();
+        return;
+      }
+      this.frameW = w;
+      this.frameH = h;
+      this.srcW = srcW;
+      this.srcH = srcH;
+      this.cursorX = cx;
+      this.cursorY = cy;
+      this.cursorVisible = (flags & 2) !== 0;
+      this.lastOkTs = Date.now();
+      this._failCount = 0;
+      // Unchanged frame: keep the bitmap, only the cursor may have moved.
+      if ((flags & 4) && this.bitmap) {
+        if (this.cursorX !== this._drawnCx || this.cursorY !== this._drawnCy || this.cursorVisible !== this._drawnVis) {
+          this._redraw();
+        }
+        this._streamStatus(`流 ${w}x${h} · ${totalMs}ms`);
+        return;
+      }
+      if (this._decoding) {
+        this._pendingFrame = buf;
+        return;
+      }
+      this._decodeAndDraw(buf);
+    }
+
+    async _decodeAndDraw(buf) {
+      this._decoding = true;
+      try {
+        const dv = new DataView(buf);
+        const w = dv.getUint16(4, true);
+        const h = dv.getUint16(6, true);
+        const blob = new Blob([buf.slice(26)], { type: 'image/jpeg' });
+        const bmp = await this._decode(blob);
+        if (this.bitmap && this.bitmap.close) this.bitmap.close();
+        this.bitmap = bmp;
+        this._streamStatus(`流 ${w}x${h}`);
+        this._draw();
+      } catch (e) {
+        this.status('流解码错误 ' + String(e).slice(0, 24));
+      } finally {
+        this._decoding = false;
+        const next = this._pendingFrame;
+        this._pendingFrame = null;
+        if (next) this._decodeAndDraw(next);
+      }
+    }
+
+    async _httpLoop() {
+      while (this.running && !this.ws) {
         const t0 = performance.now();
         await this._fetchOne();
         const dt = performance.now() - t0;
@@ -366,6 +493,9 @@
       const { scale, ox, oy } = this._scaleOffset();
       this.ctx.imageSmoothingEnabled = true;
       this.ctx.drawImage(this.bitmap, ox, oy, this.frameW * scale, this.frameH * scale);
+      this._drawnCx = this.cursorX;
+      this._drawnCy = this.cursorY;
+      this._drawnVis = this.cursorVisible;
       this._cursor(scale, ox, oy);
     }
 

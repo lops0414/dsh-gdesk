@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"dsh-vdesktop-go/internal/buildinfo"
+	"dsh-vdesktop-go/internal/capture"
 	"dsh-vdesktop-go/internal/desktop"
 )
 
@@ -50,6 +51,7 @@ var exposeHeaders = strings.Join([]string{
 	"X-Channel", "X-Total-Ms", "X-Black", "X-Black-Reason",
 	"X-Cursor-X", "X-Cursor-Y", "X-Cursor-Visible",
 	"X-Build", "X-Build-Time", "X-Version", "X-Instance-Key",
+	"X-Compose-Ms", "X-Encode-Ms", "X-Windows",
 }, ", ")
 
 // Start binds the first free port in [Port, PortMax] and serves in background.
@@ -144,6 +146,8 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		s.handleDesktops(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/frame":
 		s.handleFrame(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/stream":
+		s.handleStream(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/vdesk/input":
 		s.handleInput(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/processes":
@@ -249,15 +253,31 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 	}
 	cursor := sess.Cursor()
 	fullDesktop := r.URL.Query().Get("channel") != "printwindow"
-	// Capture writes a shared file per desktop; serialize so two clients cannot
-	// read a half-written frame.
-	s.captureMu.Lock()
-	res, err := sess.CaptureShot(out, s.maxEdge, format, quality, fullDesktop)
-	var data []byte
-	if err == nil {
-		data, err = os.ReadFile(out)
+	maxEdge := s.maxEdge
+	if w := r.URL.Query().Get("w"); w != "" {
+		if n, err := strconv.Atoi(w); err == nil && n >= 320 && n <= 4096 {
+			maxEdge = n
+		}
 	}
-	s.captureMu.Unlock()
+	// Capture writes a shared file per desktop; serialize so two clients cannot
+	// read a half-written frame. The streaming path (jpeg + desktop channel)
+	// reuses the per-session window cache and encodes straight into memory.
+	// refresh=1 forces a repaint (benchmark / "always repaint" clients).
+	if r.URL.Query().Get("refresh") == "1" {
+		sess.MarkCaptureDirty()
+	}
+	var data []byte
+	var res capture.Result
+	if format == "jpeg" && fullDesktop {
+		data, res, err = sess.FrameJPEG(maxEdge, quality)
+	} else {
+		s.captureMu.Lock()
+		res, err = sess.CaptureShot(out, maxEdge, format, quality, fullDesktop)
+		if err == nil {
+			data, err = os.ReadFile(out)
+		}
+		s.captureMu.Unlock()
+	}
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -292,6 +312,9 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Source-Height", strconv.Itoa(res.SourceHeight))
 	h.Set("X-Channel", res.Channel)
 	h.Set("X-Total-Ms", fmt.Sprint(res.Perf["total_ms"]))
+	h.Set("X-Compose-Ms", fmt.Sprint(res.Perf["compose_ms"]))
+	h.Set("X-Encode-Ms", fmt.Sprint(res.Perf["encode_ms"]))
+	h.Set("X-Windows", fmt.Sprint(res.Perf["windows"]))
 	h.Set("X-Cursor-X", cursorX)
 	h.Set("X-Cursor-Y", cursorY)
 	h.Set("X-Cursor-Visible", cursorVis)

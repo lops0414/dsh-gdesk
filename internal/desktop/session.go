@@ -1,4 +1,4 @@
-﻿package desktop
+package desktop
 
 import (
 	"errors"
@@ -35,10 +35,66 @@ type Session struct {
 	mu     sync.Mutex
 	hb     *heartbeat
 	closed bool
+	capMu  sync.Mutex
+	cache  *capture.CompositeCache
 }
 
 func newSession(name string, hdesk windows.Handle) *Session {
 	return &Session{Name: name, hdesk: hdesk}
+}
+
+// MarkCaptureDirty makes the next frame repaint every window. Input paths call
+// it so the panel shows a keystroke/click on the very next frame instead of
+// waiting for the idle repaint interval.
+func (s *Session) MarkCaptureDirty() {
+	s.capMu.Lock()
+	c := s.cache
+	s.capMu.Unlock()
+	if c != nil {
+		c.MarkDirty()
+	}
+}
+
+// FrameJPEG returns one encoded frame for the streaming path, reusing cached
+// window bitmaps. The cache is per desktop and owned by the session.
+func (s *Session) FrameJPEG(maxLongEdge, quality int) ([]byte, capture.Result, error) {
+	s.capMu.Lock()
+	if s.cache == nil {
+		s.cache = capture.NewCompositeCache()
+	}
+	c := s.cache
+	s.capMu.Unlock()
+
+	_, _, vw, vh := capture.VirtualScreen()
+	ow, oh := vw, vh
+	if long := maxInt(vw, vh); long > maxLongEdge && maxLongEdge > 0 {
+		sc := float64(maxLongEdge) / float64(long)
+		ow = maxInt(1, int(float64(vw)*sc+0.5))
+		oh = maxInt(1, int(float64(vh)*sc+0.5))
+	}
+	type out struct {
+		jpeg []byte
+		res  capture.Result
+		err  error
+	}
+	ch := make(chan out, 1)
+	go func() {
+		j, r, err := c.Frame(s.hdesk, ow, oh, quality)
+		ch <- out{j, r, err}
+	}()
+	select {
+	case o := <-ch:
+		return o.jpeg, o.res, o.err
+	case <-time.After(pwTimeout):
+		return nil, capture.Result{}, ErrTimeout
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // callWithTimeout runs fn and abandons it after d. Abandoning is safe here:
@@ -74,6 +130,12 @@ func (s *Session) stopWorkers() {
 
 func (s *Session) close(primary map[uint32]bool) {
 	s.stopWorkers()
+	s.capMu.Lock()
+	if s.cache != nil {
+		s.cache.Dispose()
+		s.cache = nil
+	}
+	s.capMu.Unlock()
 	pids := winproc.KillablePIDs(s.hdesk)
 	winproc.TerminatePIDs(pids)
 	winproc.WaitExited(pids, 2*time.Second)
@@ -114,6 +176,7 @@ func (s *Session) CaptureZoom(out string, region [4]int, scale float64, format s
 
 // Type writes text into the target window.
 func (s *Session) Type(text string) (map[string]any, error) {
+	defer s.MarkCaptureDirty()
 	v, err := callWithTimeout(inputTimeout, func() (any, error) {
 		return input.Type(s.hdesk, text), nil
 	})
@@ -125,6 +188,7 @@ func (s *Session) Type(text string) (map[string]any, error) {
 
 // Click clicks desktop physical pixels.
 func (s *Session) Click(x, y int32, button string) (map[string]any, error) {
+	defer s.MarkCaptureDirty()
 	v, err := callWithTimeout(inputTimeout, func() (any, error) {
 		return input.Click(s.hdesk, x, y, button, s.Name, s.launch), nil
 	})
@@ -136,6 +200,7 @@ func (s *Session) Click(x, y int32, button string) (map[string]any, error) {
 
 // Keyboard runs a keyboard action.
 func (s *Session) Keyboard(action, text, key string, keys []string, repeat, delay int) (map[string]any, error) {
+	defer s.MarkCaptureDirty()
 	v, err := callWithTimeout(30*time.Second, func() (any, error) {
 		return input.Keyboard(s.hdesk, action, text, key, keys, repeat, delay), nil
 	})
@@ -147,6 +212,7 @@ func (s *Session) Keyboard(action, text, key string, keys []string, repeat, dela
 
 // Mouse runs a mouse action.
 func (s *Session) Mouse(action string, x, y, x2, y2, steps, delta int32) (map[string]any, error) {
+	defer s.MarkCaptureDirty()
 	v, err := callWithTimeout(30*time.Second, func() (any, error) {
 		return input.Mouse(s.hdesk, action, x, y, x2, y2, steps, delta, s.Name, s.launch), nil
 	})
@@ -169,6 +235,7 @@ func (s *Session) ReadText() (map[string]any, error) {
 
 // InputEvent handles the panel's frame-coordinate input.
 func (s *Session) InputEvent(params map[string]any) (map[string]any, error) {
+	defer s.MarkCaptureDirty()
 	v, err := callWithTimeout(inputTimeout, func() (any, error) {
 		return input.InputEvent(s.hdesk, params, s.Name, s.launch), nil
 	})

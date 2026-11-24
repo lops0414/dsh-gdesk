@@ -1,4 +1,4 @@
-﻿// Package capture implements the GDI capture pipelines ported from the
+// Package capture implements the GDI capture pipelines ported from the
 // upstream Python sidecar: a display-DC chain for the live desktop, and a
 // PrintWindow composition for per-window rendering.
 package capture
@@ -34,6 +34,7 @@ type Result struct {
 	Black        bool           `json:"black"`
 	BlackInfo    map[string]any `json:"black_info"`
 	Perf         map[string]int64 `json:"perf,omitempty"`
+	Unchanged    bool           `json:"unchanged,omitempty"`
 }
 
 // VirtualScreen returns the virtual screen rect in physical pixels.
@@ -286,6 +287,48 @@ func IsBlack(rgb []byte, w, h int) map[string]any {
 		"dark_ratio": dr, "samples": n}
 }
 
+// IsBlackBGRA is IsBlack for a top-down BGRA canvas; it avoids building an RGB
+// copy just for the black-frame check.
+func IsBlackBGRA(bgra []byte, w, h int) map[string]any {
+	if w <= 0 || h <= 0 || len(bgra) < w*h*4 {
+		return map[string]any{"black": true, "mean": 0.0, "std": 0.0, "dark_ratio": 1.0, "samples": 0}
+	}
+	sx, sy := w/64, h/64
+	if sx < 1 {
+		sx = 1
+	}
+	if sy < 1 {
+		sy = 1
+	}
+	var n, dark int
+	var sum, sum2 float64
+	for y := 0; y < h; y += sy {
+		for x := 0; x < w; x += sx {
+			i := (y*w + x) * 4
+			l := 0.299*float64(bgra[i+2]) + 0.587*float64(bgra[i+1]) + 0.114*float64(bgra[i])
+			sum += l
+			sum2 += l * l
+			if l < 8 {
+				dark++
+			}
+			n++
+		}
+	}
+	if n == 0 {
+		return map[string]any{"black": true, "mean": 0.0, "std": 0.0, "dark_ratio": 1.0, "samples": 0}
+	}
+	mean := sum / float64(n)
+	variance := sum2/float64(n) - mean*mean
+	if variance < 0 {
+		variance = 0
+	}
+	std := sqrt(variance)
+	dr := float64(dark) / float64(n)
+	black := (mean < 5.0 && std < 2.0) || dr > 0.99
+	return map[string]any{"black": black, "mean": mean, "std": std,
+		"dark_ratio": dr, "samples": n}
+}
+
 func sqrt(v float64) float64 {
 	if v <= 0 {
 		return 0
@@ -304,6 +347,20 @@ func sqrt(v float64) float64 {
 // wallpaper) into an RGB buffer of the virtual screen. It works from any
 // thread: windows are enumerated through the desktop handle, not EnumWindows.
 func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb []byte, vx, vy, vw, vh int, perf map[string]int64, err error) {
+	canvas, vx, vy, vw, vh, perf, err := composeCanvas(hdesk, fullDesktop, outW, outH)
+	if err != nil {
+		return nil, vx, vy, vw, vh, perf, err
+	}
+	defer canvas.cleanup()
+	tc := time.Now()
+	rgb = bgraToRGB(canvas.bytes())
+	perf["convert_ms"] = time.Since(tc).Milliseconds()
+	return rgb, vx, vy, vw, vh, perf, nil
+}
+
+// composeCanvas renders the desktop into a BGRA canvas. Callers own the result
+// and must call cleanup.
+func composeCanvas(hdesk windows.Handle, fullDesktop bool, outW, outH int) (canvas *dib, vx, vy, vw, vh int, perf map[string]int64, err error) {
 	t0 := time.Now()
 	perf = map[string]int64{}
 	vx, vy, vw, vh = VirtualScreen()
@@ -313,11 +370,10 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb
 	if outW <= 0 || outH <= 0 {
 		outW, outH = vw, vh
 	}
-	canvas, err := newDIB(outW, outH, 32)
+	canvas, err = newDIB(outW, outH, 32)
 	if err != nil {
 		return nil, vx, vy, vw, vh, perf, err
 	}
-	defer canvas.cleanup()
 	if fullDesktop {
 		if wp := loadWallpaperBGRA(outW, outH); wp != nil {
 			copy(canvas.bytes(), wp)
@@ -356,6 +412,7 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb
 	}
 	sx := float64(outW) / float64(vw)
 	sy := float64(outH) / float64(vh)
+	var printMs, stretchMs int64
 	for i := len(wins) - 1; i >= 0; i-- { // enumeration is top->bottom
 		w := wins[i]
 		ww := int(w.rect.Right - w.rect.Left)
@@ -364,6 +421,7 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb
 		if err != nil {
 			continue
 		}
+		tp := time.Now()
 		ok := win32.PrintWindow(w.hwnd, tmp.dc, win32.PW_RENDERFULLCONTENT)
 		if !ok {
 			if src := win32.GetWindowDC(w.hwnd); src != 0 {
@@ -371,20 +429,28 @@ func ComposeDesktop(hdesk windows.Handle, fullDesktop bool, outW, outH int) (rgb
 				win32.ReleaseDC(w.hwnd, src)
 			}
 		}
+		printMs += time.Since(tp).Milliseconds()
 		dx := int(float64(int(w.rect.Left)-vx)*sx + 0.5)
 		dy := int(float64(int(w.rect.Top)-vy)*sy + 0.5)
 		dw := int(float64(ww)*sx + 0.5)
 		dh := int(float64(wh)*sy + 0.5)
 		if dw > 0 && dh > 0 {
+			ts := time.Now()
 			// Compose scaled directly into the output canvas: this avoids
 			// building a full-resolution canvas and rescaling it every frame.
 			win32.StretchBlt(canvas.dc, int32(dx), int32(dy), int32(dw), int32(dh),
 				tmp.dc, 0, 0, int32(ww), int32(wh), win32.SRCCOPY)
+			stretchMs += time.Since(ts).Milliseconds()
 		}
 		tmp.cleanup()
 	}
+	tc := time.Now()
+	_ = tc
+	perf["printwindow_ms"] = printMs
+	perf["stretch_ms"] = stretchMs
+	perf["windows"] = int64(len(wins))
 	perf["compose_ms"] = time.Since(t0).Milliseconds()
-	return bgraToRGB(canvas.bytes()), vx, vy, vw, vh, perf, nil
+	return canvas, vx, vy, vw, vh, perf, nil
 }
 
 // Shot captures one frame using the PrintWindow composition and encodes it.
@@ -402,22 +468,52 @@ func Shot(hdesk windows.Handle, out string, maxLongEdge int, format string, qual
 		ow = max(1, int(float64(vw0)*scale+0.5))
 		oh = max(1, int(float64(vh0)*scale+0.5))
 	}
-	rgb, vx, vy, vw, vh, perf, err := ComposeDesktop(hdesk, fullDesktop, ow, oh)
+	canvas, vx, vy, vw, vh, perf, err := composeCanvas(hdesk, fullDesktop, ow, oh)
 	if err != nil {
 		return res, err
 	}
+	defer canvas.cleanup()
 	res.Perf = perf
-	info := IsBlack(rgb, ow, oh)
-	res.Black = info["black"].(bool)
-	res.BlackInfo = info
 	res.Width, res.Height = ow, oh
 	res.SourceWidth, res.SourceHeight = vw, vh
 	res.Scale = scale
 	res.Origin = [2]int{vx, vy}
-	n, err := Encode(out, format, rgb, ow, oh, quality)
-	if err != nil {
-		return res, err
+
+	te := time.Now()
+	var n int64
+	if format == "jpeg" || format == "jpg" {
+		info := IsBlackBGRA(canvas.bytes(), ow, oh)
+		res.Black = info["black"].(bool)
+		res.BlackInfo = info
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+			return res, err
+		}
+		f, ferr := os.Create(out)
+		if ferr != nil {
+			return res, ferr
+		}
+		written, werr := EncodeJPEGbgra(f, canvas.bytes(), ow, oh, quality, nil)
+		if werr == nil {
+			werr = f.Close()
+		} else {
+			f.Close()
+		}
+		if werr != nil {
+			return res, werr
+		}
+		n = int64(written)
+	} else {
+		rgb := bgraToRGB(canvas.bytes())
+		info := IsBlack(rgb, ow, oh)
+		res.Black = info["black"].(bool)
+		res.BlackInfo = info
+		n, err = Encode(out, format, rgb, ow, oh, quality)
+		if err != nil {
+			return res, err
+		}
 	}
+	res.Perf["encode_ms"] = time.Since(te).Milliseconds()
+	res.Perf["pixels"] = int64(ow * oh)
 	res.Bytes = n
 	res.Perf["total_ms"] = time.Since(t0).Milliseconds()
 	return res, nil
