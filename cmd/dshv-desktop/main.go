@@ -50,6 +50,7 @@ func main() {
 		parentPID    = flag.Uint("parent-pid", 0, "internal: parent process id for the heartbeat helper")
 		instanceKey  = flag.String("instance-key", "plugin", `single-instance key for --rpc stdio ("" disables the lock)`)
 		allowMulti   = flag.Bool("allow-multi-instance", false, "keep running even when another sidecar holds --instance-key")
+		requireOne   = flag.Bool("require-single-instance", false, "exit 75 instead of continuing when --instance-key is already held")
 	)
 	flag.Parse()
 
@@ -112,21 +113,31 @@ func main() {
 
 	// One sidecar per instance key. Two RPC sidecars would both advertise
 	// dshv-* desktops on the same window station, and a boot sweep in either
-	// one would kill the other's desktops; the mutex makes that impossible.
-	// 3s of retry absorbs the reload window where the previous instance is
-	// still exiting. Exit code 75 (EX_TEMPFAIL) marks an instance conflict so
-	// the JS host can tell it apart from a crash.
+	// one would kill the other's desktops; the mutex makes that visible and,
+	// with --require-single-instance, impossible.
+	//
+	// Enforcement is opt-in on purpose: `plugin_manager remove_bundle` does not
+	// dispose the active plugin fiber (measured), so the previous sidecar can
+	// outlive the JS supervisor and hold the key forever. Exiting on conflict
+	// would then break every tool call of the newly installed plugin. The
+	// default is therefore advisory (log + continue); strict mode remains for
+	// scripts and CI. Exit code 75 (EX_TEMPFAIL) marks a strict conflict.
 	var instLock *instance.Lock
 	if *instanceKey != "" {
 		lock, already, err := instance.AcquireWait(*instanceKey, 3*time.Second)
 		switch {
 		case err != nil:
 			log.Printf("[dshv] instance lock: %v", err)
-		case already && !*allowMulti:
+		case already && *requireOne && !*allowMulti:
 			lock.Release()
 			log.Printf("[dshv] instance %q is already held by another sidecar; exiting (75). "+
 				"Use --allow-multi-instance or a distinct --instance-key to run a second one.", *instanceKey)
 			os.Exit(75)
+		case already:
+			lock.Release()
+			log.Printf("[dshv] WARN instance %q is already held by another sidecar; continuing as a "+
+				"secondary instance (the panel prefers the newest build; pass --require-single-instance "+
+				"to make this fatal)", *instanceKey)
 		default:
 			instLock = lock
 			log.Printf("[dshv] instance lock acquired key=%q", *instanceKey)

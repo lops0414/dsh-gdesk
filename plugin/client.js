@@ -1220,6 +1220,12 @@
     });
   }
 
+  // Deterministic hook for scripts/client-probe-test.mjs: port selection is the
+  // one panel behaviour that cannot be exercised over HTTP.
+  if (typeof globalThis !== 'undefined' && globalThis.__VDESK_TEST_HOOK__) {
+    globalThis.__vdeskProbeFrameServers = probeFrameServers;
+  }
+
   if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     install(window.__ModuleLoader__);
   }

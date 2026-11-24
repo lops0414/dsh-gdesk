@@ -294,11 +294,31 @@ func (m *Manager) Sweep() (map[string]any, error) {
 				return
 			}
 			pids := winproc.KillablePIDs(h)
+			// A shell started on the virtual desktop (explorer.exe launched by
+			// Create) has no "killable" app window, but it still holds the
+			// desktop open, so CloseDesktop would fail and the orphan would
+			// survive every sweep. Kill the vdesk-only shells too; the primary
+			// window station baseline is never touched.
+			seen := map[uint32]bool{}
+			for _, pid := range pids {
+				seen[pid] = true
+			}
+			for _, pid := range shellPIDsOnDesktop(h) {
+				if !m.primary[pid] && !seen[pid] {
+					seen[pid] = true
+					pids = append(pids, pid)
+				}
+			}
 			if len(pids) > 0 {
 				winproc.TerminatePIDs(pids)
 				winproc.WaitExited(pids, 1500*time.Millisecond)
 			}
-			win32.CloseDesktop(h)
+			for attempt := 0; attempt < 10; attempt++ {
+				if err := win32.CloseDesktopEx(h); err == nil {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 			probe := win32.OpenDesktop(name, win32.DesktopReadObjects)
 			if probe != 0 {
 				win32.CloseDesktop(probe)

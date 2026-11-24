@@ -6,7 +6,10 @@
 //
 // Checks:
 //   1. a sidecar acquires its instance key and answers /vdesk/version
-//   2. a second sidecar with the SAME key waits ~3s, then exits 75
+//   2. a second sidecar with the SAME key + --require-single-instance waits
+//      ~3s, then exits 75 without binding a port
+//   2b. the same conflict WITHOUT the flag keeps serving (advisory default:
+//      remove_bundle leaves the previous sidecar alive)
 //   3. a sidecar with a DIFFERENT key coexists (both versions answer)
 //   4. closing the first releases the lock: a new one can take the same key
 import { spawn } from 'node:child_process';
@@ -27,13 +30,14 @@ const record = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${detail ?? ''}`);
 };
 
-function start(key, port) {
+function start(key, port, extra = []) {
   const proc = spawn(exe, [
     '--rpc', 'stdio',
     '--instance-key', key,
     '--frame-host', '127.0.0.1',
     '--frame-port', String(port),
     '--frame-port-max', '8799',
+    ...extra,
   ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const pending = new Map();
   let seq = 0;
@@ -94,6 +98,7 @@ const KEY = 'instance-test-a';
 const PORT_A = 8796;
 const PORT_B = 8797;
 let a = null;
+let b2 = null;
 let c = null;
 let d = null;
 try {
@@ -109,8 +114,8 @@ try {
     va.headers.get('x-version') === vj.version && va.headers.get('x-instance-key') === KEY,
     `X-Build=${va.headers.get('x-build')} X-Version=${va.headers.get('x-version')}`);
 
-  // --- 2. same key: the newcomer must bail out after the retry window -------
-  const b = start(KEY, PORT_B);
+  // --- 2. same key in strict mode: the newcomer must bail out --------------
+  const b = start(KEY, PORT_B, ['--require-single-instance']);
   const t0 = Date.now();
   const codeB = await Promise.race([b.exited, new Promise((r) => setTimeout(() => r('timeout'), 15000))]);
   const waitedMs = Date.now() - t0;
@@ -118,6 +123,17 @@ try {
     `exit=${codeB} waitedMs=${waitedMs} stderr=${JSON.stringify(b.stderr().trim().split('\n').pop() || '')}`);
   record('instance.conflict-no-port', await version(PORT_B).then(() => false).catch(() => true),
     `port ${PORT_B} untouched`);
+
+  // --- 2b. same key in the default (advisory) mode: keeps serving ----------
+  // `plugin_manager remove_bundle` does not dispose the active plugin fiber, so
+  // a surviving sidecar must not block the newly installed plugin.
+  const b2run = start(KEY, PORT_B);
+  b2 = b2run;
+  const vb2 = await waitVersion(PORT_B);
+  record('instance.advisory-default', vb2.json.ok === true && vb2.json.pid !== vj.pid,
+    `serving anyway: pid=${vb2.json.pid} key=${vb2.json.instanceKey}`);
+  await closeSidecar(b2run);
+  b2 = null;
 
   // --- 3. different key: both serve, versions differ by pid -----------------
   c = start('instance-test-b', PORT_B);
@@ -137,7 +153,7 @@ try {
 } catch (e) {
   record('fatal', false, String(e));
 } finally {
-  for (const s of [a, c, d]) {
+  for (const s of [a, b2, c, d]) {
     if (s) await closeSidecar(s);
   }
   const passes = steps.filter((s) => s.ok).length;

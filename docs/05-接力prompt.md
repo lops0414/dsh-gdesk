@@ -22,7 +22,8 @@ github.com/jafewff/dsh-vdesktop 1:1 复刻成「Go sidecar + 最小 JS 壳 + DSH
   .\plugin\bin\dshv-desktop.exe --selftest --selftest-exe (Resolve-Path .\build\dshv-testgui.exe).Path --selftest-out .selftest\clean2   → 期望 10/10, exit 0
   node scripts\smoke.mjs        → 期望 8/8
   node scripts\notepad-test.mjs → 期望 6/6，读回 100 个汉字
-  node scripts\instance-test.mjs → 期望 8/8（单实例锁 + /vdesk/version 握手）
+  node scripts\instance-test.mjs → 期望 9/9（单实例锁 + /vdesk/version 握手）
+  node scripts\client-probe-test.mjs → 期望 7/7（面板选端口算法，Node 里跑真实 client.js）
 - 二进制一律用 plugin\bin\dshv-desktop.exe；build\ 下只有 dshv-testgui.exe（别再用 build\dshv-desktop.exe）。
 - 把四条结果贴给我（关键数字 + 失败项的原文），然后再问我要做什么。
 

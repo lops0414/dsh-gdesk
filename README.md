@@ -45,9 +45,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 - Agent 侧：`vdesk_desktop_create` → `vdesk_screenshot` / `vdesk_click` / `vdesk_type` / `vdesk_read_text` / `vdesk_zoom` → `vdesk_desktop_close`；孤儿桌面用 `vdesk_orphan_sweep`。
 - 面板侧：选择桌面 → 实时帧（1280 长边、PNG、200ms 轮询）→ 点击即真实输入（帧坐标映射为桌面坐标后 `PostMessage`）→ 底部输入栏可追加写入。
-- 单实例：sidecar 按 `--instance-key`（插件默认 `plugin`）持有命名互斥量，重复实例等待 3s 后以退出码 75 退出；
-  `GET /vdesk/version` 返回 `commit/buildTime/pid/port/instanceKey`，面板探测 8790–8799 后**按构建时间挑最新实例**，
-  并在标题栏显示 `commit :port`（多实例时显示 `⚠ … ×N`）。
+- 单实例：sidecar 按 `--instance-key`（插件默认 `plugin`）持有命名互斥量；默认**告警放行**
+  （`plugin_manager remove_bundle` 不会 dispose 活动插件，旧 sidecar 会活得比插件久），
+  `--require-single-instance` 才以 exit 75 拒绝第二个实例。
+  `GET /vdesk/version` 返回 `commit/buildTime/pid/port/instanceKey`，面板探测 8790–8799 后
+  **按构建时间挑最新实例**，并在标题栏显示 `commit :port`（多实例时显示 `⚠ … ×N`）。
 
 ## 自测
 
@@ -63,8 +65,11 @@ node scripts\smoke.mjs
 # Windows 11 记事本 100 汉字（6 项）
 node scripts\notepad-test.mjs
 
-# 单实例锁 + /vdesk/version 握手（8 项）
+# 单实例锁 + /vdesk/version 握手（9 项）
 node scripts\instance-test.mjs
+
+# 面板端口选择算法（7 项，Node 里跑真实的 client.js 探测逻辑）
+node scripts\client-probe-test.mjs
 
 # 清理孤儿桌面
 .\plugin\bin\dshv-desktop.exe --sweep
