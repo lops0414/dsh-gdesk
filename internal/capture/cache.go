@@ -24,7 +24,10 @@ const (
 
 type cachedWindow struct {
 	rect     windows.Rect
-	dib      *dib
+	dib      *dib // full-size window bitmap from PrintWindow
+	scaled   *dib // pre-scaled copy at canvas resolution (BitBlt per frame)
+	scaleW   int
+	scaleH   int
 	captured time.Time
 }
 
@@ -64,7 +67,12 @@ func (c *CompositeCache) Dispose() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for h, w := range c.wins {
-		w.dib.cleanup()
+		if w.dib != nil {
+			w.dib.cleanup()
+		}
+		if w.scaled != nil {
+			w.scaled.cleanup()
+		}
 		delete(c.wins, h)
 	}
 	if c.canvas != nil {
@@ -163,7 +171,15 @@ func (c *CompositeCache) Frame(hdesk windows.Handle, outW, outH, quality int) ([
 			wc.rect = w.rect
 			wc.captured = time.Time{}
 		}
-		if dirty || now.Sub(wc.captured) > idleRepaint {
+		dx := int(float64(int(w.rect.Left)-vx)*sx + 0.5)
+		dy := int(float64(int(w.rect.Top)-vy)*sy + 0.5)
+		dw := int(float64(ww)*sx + 0.5)
+		dh := int(float64(wh)*sy + 0.5)
+		if dw <= 0 || dh <= 0 {
+			continue
+		}
+		needCapture := dirty || now.Sub(wc.captured) > idleRepaint
+		if needCapture {
 			tp := time.Now()
 			if !win32.PrintWindow(w.hwnd, wc.dib.dc, win32.PW_RENDERFULLCONTENT) {
 				if src := win32.GetWindowDC(w.hwnd); src != 0 {
@@ -174,22 +190,41 @@ func (c *CompositeCache) Frame(hdesk windows.Handle, outW, outH, quality int) ([
 			wc.captured = now
 			printMs += time.Since(tp).Milliseconds()
 		}
+		// Scale once per capture/size change. StretchBlt of a 2.6MP window every
+		// frame was the remaining per-frame cost (~10ms); a 1:1 BitBlt is ~1ms.
+		if needCapture || wc.scaled == nil || wc.scaleW != dw || wc.scaleH != dh {
+			if wc.scaled != nil {
+				wc.scaled.cleanup()
+				wc.scaled = nil
+			}
+			ts := time.Now()
+			sd, err := newDIB(dw, dh, 32)
+			if err == nil {
+				if win32.StretchBlt(sd.dc, 0, 0, int32(dw), int32(dh),
+					wc.dib.dc, 0, 0, int32(ww), int32(wh), win32.SRCCOPY) {
+					wc.scaled = sd
+					wc.scaleW, wc.scaleH = dw, dh
+				} else {
+					sd.cleanup()
+				}
+			}
+			stretchMs += time.Since(ts).Milliseconds()
+		}
 		painted[w.hwnd] = true
-		dx := int(float64(int(w.rect.Left)-vx)*sx + 0.5)
-		dy := int(float64(int(w.rect.Top)-vy)*sy + 0.5)
-		dw := int(float64(ww)*sx + 0.5)
-		dh := int(float64(wh)*sy + 0.5)
-		if dw <= 0 || dh <= 0 {
+		if wc.scaled == nil {
 			continue
 		}
-		ts := time.Now()
-		win32.StretchBlt(canvas.dc, int32(dx), int32(dy), int32(dw), int32(dh),
-			wc.dib.dc, 0, 0, int32(ww), int32(wh), win32.SRCCOPY)
-		stretchMs += time.Since(ts).Milliseconds()
+		win32.BitBlt(canvas.dc, int32(dx), int32(dy), int32(dw), int32(dh),
+			wc.scaled.dc, 0, 0, win32.SRCCOPY)
 	}
 	for h, wc := range c.wins {
 		if !painted[h] {
-			wc.dib.cleanup()
+			if wc.dib != nil {
+				wc.dib.cleanup()
+			}
+			if wc.scaled != nil {
+				wc.scaled.cleanup()
+			}
 			delete(c.wins, h)
 		}
 	}

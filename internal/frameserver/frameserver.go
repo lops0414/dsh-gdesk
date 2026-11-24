@@ -51,7 +51,7 @@ var exposeHeaders = strings.Join([]string{
 	"X-Channel", "X-Total-Ms", "X-Black", "X-Black-Reason",
 	"X-Cursor-X", "X-Cursor-Y", "X-Cursor-Visible",
 	"X-Build", "X-Build-Time", "X-Version", "X-Instance-Key",
-	"X-Compose-Ms", "X-Encode-Ms", "X-Windows",
+	"X-Compose-Ms", "X-Encode-Ms", "X-Windows", "X-Printwindow-Ms", "X-Stretch-Ms",
 }, ", ")
 
 // Start binds the first free port in [Port, PortMax] and serves in background.
@@ -315,6 +315,8 @@ func (s *Server) handleFrame(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Compose-Ms", fmt.Sprint(res.Perf["compose_ms"]))
 	h.Set("X-Encode-Ms", fmt.Sprint(res.Perf["encode_ms"]))
 	h.Set("X-Windows", fmt.Sprint(res.Perf["windows"]))
+	h.Set("X-Printwindow-Ms", fmt.Sprint(res.Perf["printwindow_ms"]))
+	h.Set("X-Stretch-Ms", fmt.Sprint(res.Perf["stretch_ms"]))
 	h.Set("X-Cursor-X", cursorX)
 	h.Set("X-Cursor-Y", cursorY)
 	h.Set("X-Cursor-Visible", cursorVis)
