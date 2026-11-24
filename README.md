@@ -13,6 +13,7 @@
 - [DSH 插件 API 调研](docs/02-DSH插件API调研.md)
 - [自测报告](docs/03-自测报告.md)
 - [交接文档（新会话必读）](docs/04-交接文档.md)
+- [新会话接力 Prompt](docs/05-接力prompt.md)
 
 ## 构建
 
