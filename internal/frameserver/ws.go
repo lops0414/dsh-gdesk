@@ -186,6 +186,11 @@ func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.
 	if err != nil {
 		return nil, nil, err
 	}
+	// Frame writes are tiny header + large payload; Nagle would hold the header
+	// for an ACK (~20-40ms) and cap the stream at ~40fps.
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
@@ -210,7 +215,7 @@ func headerHas(v, token string) bool {
 	return false
 }
 
-// writeWSBinary writes one unmasked binary frame.
+// writeWSBinary writes one unmasked binary frame in a single writev.
 func writeWSBinary(conn net.Conn, payload []byte) error {
 	var hdr [10]byte
 	n := len(payload)
@@ -228,10 +233,8 @@ func writeWSBinary(conn net.Conn, payload []byte) error {
 		binary.BigEndian.PutUint64(hdr[2:], uint64(n))
 		hn = 10
 	}
-	if _, err := conn.Write(hdr[:hn]); err != nil {
-		return err
-	}
-	_, err := conn.Write(payload)
+	bufs := net.Buffers{hdr[:hn], payload}
+	_, err := bufs.WriteTo(conn)
 	return err
 }
 
