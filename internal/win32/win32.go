@@ -1,4 +1,4 @@
-﻿// Package win32 is a thin, dependency-free binding layer over the Win32 APIs
+// Package win32 is a thin, dependency-free binding layer over the Win32 APIs
 // that dsh-vdesktop-go needs. It uses only the Go standard library and
 // golang.org/x/sys/windows; no CGO and no third-party Win32 wrapper.
 package win32
@@ -26,6 +26,7 @@ var (
 	procOpenDesktopW       = User32.NewProc("OpenDesktopW")
 	procCloseDesktop       = User32.NewProc("CloseDesktop")
 	procSetThreadDesktop   = User32.NewProc("SetThreadDesktop")
+	procSwitchDesktop      = User32.NewProc("SwitchDesktop")
 	procGetThreadDesktop   = User32.NewProc("GetThreadDesktop")
 	procEnumDesktopsW      = User32.NewProc("EnumDesktopsW")
 	procEnumDesktopWindows = User32.NewProc("EnumDesktopWindows")
@@ -222,9 +223,22 @@ func OpenDesktop(name string, access uint32) windows.Handle {
 	return windows.Handle(r1)
 }
 
-// CloseDesktop closes a desktop handle.
-func CloseDesktop(h windows.Handle) bool {
+// SwitchDesktop makes h the input desktop of the calling window station. The
+// caller needs DESKTOP_SWITCHDESKTOP access; the thread must not be attached to
+// the target desktop.
+func SwitchDesktop(h windows.Handle) (bool, error) {
 	if h == 0 {
+		return false, fmt.Errorf("SwitchDesktop: nil desktop")
+	}
+	r1, _, e := procSwitchDesktop.Call(uintptr(h))
+	if r1 == 0 {
+		return false, errFromCall(e)
+	}
+	return true, nil
+}
+
+// CloseDesktop closes a desktop handle.
+func CloseDesktop(h windows.Handle) bool {	if h == 0 {
 		return true
 	}
 	r1, _, _ := procCloseDesktop.Call(uintptr(h))

@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"time"
 
 	"dsh-vdesktop-go/internal/desktop"
+	"dsh-vdesktop-go/internal/dxgi"
 	"dsh-vdesktop-go/internal/frameserver"
 	"dsh-vdesktop-go/internal/input"
 	"dsh-vdesktop-go/internal/instance"
@@ -51,11 +53,30 @@ func main() {
 		instanceKey  = flag.String("instance-key", "plugin", `single-instance key for --rpc stdio ("" disables the lock)`)
 		allowMulti   = flag.Bool("allow-multi-instance", false, "keep running even when another sidecar holds --instance-key")
 		requireOne   = flag.Bool("require-single-instance", false, "exit 75 instead of continuing when --instance-key is already held")
+		dxgiProbe    = flag.String("dxgi-probe", "", "internal: grab one DXGI Desktop Duplication frame to a PNG and exit")
+		dxgiSwitch   = flag.String("dxgi-switch", "", "internal: with --dxgi-probe, switch to this desktop first (switches back)")
 	)
 	flag.Parse()
 
 	if *hbDesktop != "" {
 		os.Exit(desktop.RunHeartbeatHelper(*hbDesktop, uint32(*parentPID)))
+	}
+
+	if *dxgiProbe != "" {
+		var rep *dxgi.Report
+		var err error
+		if *dxgiSwitch != "" {
+			rep, err = grabWithDesktopSwitch(*dxgiSwitch, *dxgiProbe)
+		} else {
+			rep, err = dxgi.Grab(*dxgiProbe)
+		}
+		if err != nil {
+			log.Printf("[dshv] dxgi probe: %v", err)
+			os.Exit(1)
+		}
+		b, _ := json.Marshal(rep)
+		fmt.Println(string(b))
+		return
 	}
 
 	if *taskbarCfg != "" {
@@ -169,6 +190,59 @@ func main() {
 	// self-clean contract), then exit 0.
 	mgr.CloseAll()
 	instLock.Release()
+}
+
+// grabWithDesktopSwitch temporarily makes a virtual desktop the input desktop,
+// grabs one DXGI frame (Desktop Duplication only sees the active desktop) and
+// switches back. A watchdog switches back even if the grab hangs.
+func grabWithDesktopSwitch(name, out string) (*dxgi.Report, error) {
+	// Desktop Duplication refuses a thread that is not on the active desktop
+	// (E_ACCESSDENIED), so the probe thread moves onto the target desktop too.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	target := win32.OpenDesktop(name, win32.DesktopAll)
+	if target == 0 {
+		return nil, fmt.Errorf("OpenDesktop(%q) failed", name)
+	}
+	back := win32.OpenDesktop("Default", win32.DesktopAll)
+	if back == 0 {
+		win32.CloseDesktop(target)
+		return nil, fmt.Errorf("OpenDesktop(Default) failed")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			win32.SwitchDesktop(back)
+		}
+	}()
+	if ok, err := win32.SwitchDesktop(target); !ok {
+		close(done)
+		win32.CloseDesktop(target)
+		win32.CloseDesktop(back)
+		return nil, fmt.Errorf("SwitchDesktop(%q): %w", name, err)
+	}
+	log.Printf("[dshv] switched to desktop %q for a DXGI probe (automatic switch back)", name)
+	if err := win32.SetThreadDesktop(target); err != nil {
+		log.Printf("[dshv] SetThreadDesktop(%q): %v", name, err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	rep, err := dxgi.Grab(out)
+	if setErr := win32.SetThreadDesktop(back); setErr != nil {
+		log.Printf("[dshv] SetThreadDesktop(Default): %v", setErr)
+	}
+	if ok, serr := win32.SwitchDesktop(back); !ok {
+		log.Printf("[dshv] switch back failed: %v", serr)
+	}
+	close(done)
+	// Closing a desktop the probe thread was attached to returns BUSY; the
+	// process exits right after this call anyway.
+	win32.CloseDesktop(target)
+	win32.CloseDesktop(back)
+	return rep, err
 }
 
 func emit(v any, err error) {
