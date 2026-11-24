@@ -4,6 +4,10 @@
  * This file is UI only: it renders the frame canvas, maps pointer positions to
  * frame coordinates and sends them to the Go frame data plane. It contains no
  * desktop logic and never touches Win32.
+ *
+ * The surface is a Conversation View ("映幕") registered beside Chat and
+ * Trajectory in `conversation.view`, not a floating dialog: a whole page shows
+ * the screen better than a popup that covers the conversation.
  */
 (function () {
   'use strict';
@@ -33,7 +37,7 @@
 
   // Probe every port and ask each responder for its build identity, then pick
   // the newest build. First-responder-wins would let a stale binary on 8790
-  // serve the panel while the current build listens on 8791.
+  // serve the page while the current build listens on 8791.
   async function probePort(port) {
     const base = frameBase(port);
     const v = await fetchJSON(`${base}/vdesk/version`, 1200).catch(() => null);
@@ -80,9 +84,16 @@
     };
   }
 
-  // Kept as the thin entry point used by the code below.
-  const probeFrameServer = probeFrameServers;
+  const sameInfo = (a, b) => {
+    const sig = (x) => (x
+      ? [x.port, (x.desktops || []).join('|'),
+        (x.instances || []).map((i) => `${i.port}:${i.commit}`).join('|')].join('#')
+      : '');
+    return sig(a) === sig(b);
+  };
 
+  // The page body: toolbar + live canvas + start menu + input bar. Everything
+  // is scoped to one virtual desktop chosen from the select.
   class VDesktopPanel {
     constructor(root, opts) {
       this.root = root;
@@ -117,10 +128,9 @@
 
     _build() {
       this.root.innerHTML = '';
-      this.root.style.cssText = 'position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);overflow:hidden';
+      this.root.style.cssText = 'position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);overflow:hidden';
 
       const header = this._el('div', 'display:flex;gap:6px;align-items:center;padding:6px 10px;background:var(--dsw-alias-bg-layer-1);border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);font:12px system-ui;flex:0 0 auto;user-select:none');
-      header.setAttribute('data-drag', '1');
       this.select = this._el('select', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 4px');
       this.select.onchange = () => {
         this.desktop = this.select.value;
@@ -129,18 +139,13 @@
       this.refreshBtn = this._el('button', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 8px;cursor:pointer', '⟳');
       this.refreshBtn.title = '刷新桌面列表';
       this.refreshBtn.onclick = () => this.refreshDesktops();
+      this.instTag = this._el('span', 'color:var(--dsw-alias-label-secondary);font:10px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap;opacity:.85');
       this.spacer = this._el('span', 'flex:1');
       this.closeBtn = this._el('button', 'background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:4px;padding:2px 8px;cursor:pointer', '关闭桌面');
       this.closeBtn.onclick = () => this.closeDesktop();
-      this.hideBtn = this._el('button', 'background:transparent;border:none;color:#999;cursor:pointer;font:13px system-ui;padding:2px 6px', '✕');
-      this.hideBtn.title = '收起面板';
-      this.hideBtn.onclick = () => {
-        if (typeof this.opts.onClose === 'function') this.opts.onClose();
-      };
-      this.instTag = this._el('span', 'color:var(--dsw-alias-label-secondary);font:10px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap;opacity:.85');
-      header.append(this.select, this.refreshBtn, this.instTag, this.spacer, this.closeBtn, this.hideBtn);
+      header.append(this.select, this.refreshBtn, this.instTag, this.spacer, this.closeBtn);
 
-      const stage = this._el('div', 'position:relative;flex:1 1 auto;min-height:0;overflow:hidden');
+      const stage = this._el('div', 'position:relative;flex:1 1 auto;min-height:0;overflow:hidden;background:#000');
       this.canvas = this._el('canvas', 'position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair');
       this.canvas.addEventListener('click', (ev) => this._onClick(ev));
       this.canvas.addEventListener('mousemove', (ev) => this._onMove(ev));
@@ -631,17 +636,9 @@
       try {
         await this._post('/vdesk/close_desktop', {});
         this.startMenu.style.display = 'none';
-        setTimeout(() => this.refreshDesktops(), 400);
+        if (typeof this.opts.onClosed === 'function') this.opts.onClosed();
       } catch {}
     }
-  }
-
-  // Shared launcher/panel state. The launcher lives in the composer tool row,
-// the panel is portaled to <body> so the docked composer cannot clip it.
-  const vdeskStore = { open: false, info: null, desktop: '', dismissed: false, listeners: new Set() };
-  function vdeskSet(patch) {
-    Object.assign(vdeskStore, patch);
-    for (const fn of vdeskStore.listeners) fn();
   }
 
   function install(loader) {
@@ -653,544 +650,149 @@
         const useState = React.useState;
         const useEffect = React.useEffect;
         const useRef = React.useRef;
-        let ReactDOM = null;
-        try {
-          ReactDOM = require('react-dom');
-        } catch {
-          ReactDOM = null;
-        }
 
-        function useVdesk() {
-          const [, force] = useState(0);
-          useEffect(() => {
-            const fn = () => force((x) => x + 1);
-            vdeskStore.listeners.add(fn);
-            return () => vdeskStore.listeners.delete(fn);
-          }, []);
-          return vdeskStore;
-        }
-
-        const launcherStyle = {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 6,
-          height: 28,
-          padding: '0 10px',
-          margin: '0 2px',
-          border: '1px solid var(--dsw-alias-border-l1)',
-          borderRadius: 8,
-          background: 'transparent',
-          color: 'var(--dsw-alias-label-secondary)',
-          font: '12px/1 system-ui, sans-serif',
-          cursor: 'pointer',
-          whiteSpace: 'nowrap',
-        };
-
-        // Compact launcher registered in the composer tool row, immediately
-        // after the permission control.
-        function VDeskLauncher() {
-          const s = useVdesk();
-          return h(
-            'button',
-            {
-              type: 'button',
-              title: s.open ? '收起虚拟桌面面板' : '打开虚拟桌面面板',
-              'aria-pressed': s.open,
-              onClick: () => {
-                const next = !s.open;
-                vdeskSet({ open: next, dismissed: !next });
-              },
-              onMouseEnter: (e) => {
-                e.currentTarget.style.background = 'var(--dsw-alias-bg-layer-2)';
-                e.currentTarget.style.color = 'var(--dsw-alias-label-primary)';
-              },
-              onMouseLeave: (e) => {
-                e.currentTarget.style.background = 'transparent';
-                e.currentTarget.style.color = 'var(--dsw-alias-label-secondary)';
-              },
-              style: launcherStyle,
-            },
-            h(
-              'svg',
-              {
-                width: 16,
-                height: 16,
-                viewBox: '0 0 16 16',
-                fill: 'none',
-                stroke: 'currentColor',
-                strokeWidth: 1.4,
-                strokeLinecap: 'round',
-                strokeLinejoin: 'round',
-                'aria-hidden': true,
-              },
-              h('rect', { x: 1.5, y: 2.5, width: 13, height: 9, rx: 1.5 }),
-              h('path', { d: 'M5.5 14.5h5M8 11.5v3' }),
-            ),
-            h('span', null, '虚拟桌面'),
-            h(
-              'svg',
-              {
-                width: 12,
-                height: 12,
-                viewBox: '0 0 12 12',
-                fill: 'none',
-                stroke: 'currentColor',
-                strokeWidth: 1.4,
-                strokeLinecap: 'round',
-                strokeLinejoin: 'round',
-                'aria-hidden': true,
-              },
-              s.open ? h('path', { d: 'M2.5 4.5 6 8l3.5-3.5' }) : h('path', { d: 'M2.5 7.5 6 4l3.5 3.5' }),
-            ),
-          );
-        }
-
-        // Panel host: discovers desktops, auto-opens when one appears, and
-        // portals the fixed panel to <body>.
-        function VDeskHost() {
-          const s = useVdesk();
-          const panelRef = useRef(null);
-          const stageRef = useRef(null);
-
-          // A <dialog> lives in the browser top layer, so no transformed or
-          // overflow-hidden slot container can clip it. show() is non-modal:
-          // the page behind stays interactive.
-          useEffect(() => {
-            const d = panelRef.current;
-            if (!d) return;
-            if (s.open) {
-              if (!d.open) {
-                try {
-                  d.show();
-                } catch {
-                  d.setAttribute('open', '');
-                }
-              }
-            } else if (d.open) {
-              d.close();
-            }
-          }, [s.open]);
-
-          useEffect(() => {
-            let cancel = false;
-            const tick = () => {
-              probeFrameServer().then((r) => {
-                if (cancel || !r) return;
-                const prev = vdeskStore.info;
-                const sig = (x) => (x.instances || []).map((i) => `${i.port}:${i.commit}`).join('|');
-                const changed =
-                  !prev ||
-                  prev.port !== r.port ||
-                  prev.desktops.join('|') !== r.desktops.join('|') ||
-                  sig(prev) !== sig(r);
-                // Identity-stable info: replacing it every poll would re-run
-                // the panel effect below and remount the panel (white flash).
-                if (changed) vdeskSet({ info: r });
-                if (!r.desktops.length) return;
-                const current = vdeskStore.desktop;
-                const next = current && r.desktops.includes(current) ? current : r.desktops[0];
-                if (next !== current) vdeskSet({ desktop: next });
-                if (!vdeskStore.open && !vdeskStore.dismissed) vdeskSet({ open: true });
-              });
-            };
-            tick();
-            const timer = setInterval(tick, 3000);
-            return () => {
-              cancel = true;
-              clearInterval(timer);
-            };
-          }, [s.open, s.dismissed]);
-
-          useEffect(() => {
-            if (!s.open || !s.info || !s.desktop) return undefined;
-            const el = stageRef.current;
-            if (!el) return undefined;
-            const base = frameBase(s.info.port);
-            const panel = new VDesktopPanel(el, {
-              desktop: s.desktop,
-              frameUrl: `${base}/vdesk/frame`,
-              inputUrl: `${base}/vdesk/input`,
-              scaleMode: 'contain',
-              info: s.info,
-              onClose: () => vdeskSet({ open: false, dismissed: true }),
-            });
-            panel.start();
-            return () => panel.destroy();
-          }, [s.open, s.info && s.info.port, s.desktop]);
-
-          useEffect(() => {
-            if (!s.open) return undefined;
-            const d = panelRef.current;
-            if (!d) return undefined;
-            const header = d.querySelector('[data-drag]');
-            const handle = d.querySelector('[data-resize]');
-            let drag = null;
-            let resize = null;
-            const hDown = (e) => {
-              if (e.target.closest('button,select,input,a')) return;
-              const r = d.getBoundingClientRect();
-              drag = { sx: e.clientX, sy: e.clientY, left: r.left, top: r.top };
-              d.style.left = `${r.left}px`;
-              d.style.top = `${r.top}px`;
-              d.style.right = 'auto';
-              d.style.bottom = 'auto';
-              try {
-                header.setPointerCapture(e.pointerId);
-              } catch {}
-              e.preventDefault();
-            };
-            const hMove = (e) => {
-              if (!drag) return;
-              const nx = Math.max(0, Math.min(window.innerWidth - 80, drag.left + e.clientX - drag.sx));
-              const ny = Math.max(0, Math.min(window.innerHeight - 60, drag.top + e.clientY - drag.sy));
-              d.style.left = `${nx}px`;
-              d.style.top = `${ny}px`;
-            };
-            const hUp = (e) => {
-              drag = null;
-              try {
-                header.releasePointerCapture(e.pointerId);
-              } catch {}
-            };
-            const rDown = (e) => {
-              resize = { sx: e.clientX, sy: e.clientY, w: d.offsetWidth, h: d.offsetHeight };
-              try {
-                handle.setPointerCapture(e.pointerId);
-              } catch {}
-              e.preventDefault();
-              e.stopPropagation();
-            };
-            const rMove = (e) => {
-              if (!resize) return;
-              const w = Math.max(420, Math.min(resize.w + e.clientX - resize.sx, window.innerWidth - 16));
-              const hh = Math.max(280, Math.min(resize.h + e.clientY - resize.sy, window.innerHeight - 16));
-              d.style.width = `${w}px`;
-              d.style.height = `${hh}px`;
-            };
-            const rUp = (e) => {
-              resize = null;
-              try {
-                handle.releasePointerCapture(e.pointerId);
-              } catch {}
-            };
-            if (header) {
-              header.addEventListener('pointerdown', hDown);
-              header.addEventListener('pointermove', hMove);
-              header.addEventListener('pointerup', hUp);
-              header.addEventListener('pointercancel', hUp);
-            }
-            if (handle) {
-              handle.addEventListener('pointerdown', rDown);
-              handle.addEventListener('pointermove', rMove);
-              handle.addEventListener('pointerup', rUp);
-              handle.addEventListener('pointercancel', rUp);
-            }
-            return () => {
-              if (header) {
-                header.removeEventListener('pointerdown', hDown);
-                header.removeEventListener('pointermove', hMove);
-                header.removeEventListener('pointerup', hUp);
-                header.removeEventListener('pointercancel', hUp);
-              }
-              if (handle) {
-                handle.removeEventListener('pointerdown', rDown);
-                handle.removeEventListener('pointermove', rMove);
-                handle.removeEventListener('pointerup', rUp);
-                handle.removeEventListener('pointercancel', rUp);
-              }
-            };
-          }, [s.open, s.desktop]);
-
-          const tree = h(
-            'dialog',
-            {
-              ref: panelRef,
-              className: 'vdesk-dialog',
-              onCancel: (e) => {
-                e.preventDefault();
-                vdeskSet({ open: false, dismissed: true });
-              },
-              style: {
-                padding: 0,
-                margin: 0,
-                position: 'fixed',
-                right: 24,
-                top: 64,
-                left: 'auto',
-                bottom: 'auto',
-                width: 'min(760px, calc(100vw - 48px))',
-                height: 'min(560px, calc(100vh - 190px))',
-                overflow: 'hidden',
-                border: '1px solid var(--dsw-alias-border-l1)',
-                borderRadius: 12,
-                background: 'var(--dsw-alias-bg-overlay)',
-                color: 'var(--dsw-alias-label-primary)',
-                boxShadow: '0 16px 48px rgba(0,0,0,0.35)',
-                zIndex: 2147483647,
-              },
-            },
-            h('style', null, '.vdesk-dialog::backdrop{background:transparent}'),
-            h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  flexDirection: 'column',
-                  width: '100%',
-                  height: '100%',
-                  position: 'relative',
-                  overflow: 'hidden',
-                },
-              },
-              h('div', {
-                ref: stageRef,
-                style: {
-                  flex: 1,
-                  minHeight: 0,
-                  minWidth: 0,
-                  position: 'relative',
-                  display: 'flex',
-                  background: '#000',
-                },
-              }),
-              h('div', {
-                'data-resize': '1',
-                style: {
-                  position: 'absolute',
-                  right: 2,
-                  bottom: 2,
-                  width: 16,
-                  height: 16,
-                  cursor: 'nwse-resize',
-                  pointerEvents: 'auto',
-                  zIndex: 2147483647,
-                  opacity: 0.75,
-                  borderBottomRightRadius: 9,
-                  background:
-                    'repeating-linear-gradient(135deg, transparent 0 3px, var(--dsw-alias-border-l2) 3px 4px)',
-                },
-              }),
-            ),
-          );
-          return ReactDOM && typeof ReactDOM.createPortal === 'function'
-            ? ReactDOM.createPortal(tree, document.body)
-            : tree;
-        }
-
-        function Overlay(props) {
-          const t = props && typeof props.t === 'function'
-            ? props.t
-            : (k) => ({ toggle: '虚拟桌面', noDesktop: '（无虚拟桌面，可先用 vdesk_desktop_create 创建）' }[k] || k);
-          const [open, setOpen] = useState(false);
+        // The tab body: probe the data plane, then mount the live panel. The
+        // page replaces the old floating <dialog> entirely.
+        function VDeskPage(props) {
           const [info, setInfo] = useState(null);
           const [desktop, setDesktop] = useState('');
-          const [reprobe, setReprobe] = useState(0);
-          const panelRef = useRef(null);
-          const stageRef = useRef(null);
-          const rootRef = useRef(null);
+          const [loaded, setLoaded] = useState(false);
+          const [nonce, setNonce] = useState(0);
+          const hostRef = useRef(null);
 
           useEffect(() => {
-            if (!open) return undefined;
             let cancel = false;
             const refresh = () => {
-              probeFrameServer().then((r) => {
+              probeFrameServers().then((r) => {
                 if (cancel) return;
-                setInfo(r);
-                setDesktop((current) => {
-                  if (!r || !r.desktops.length) return current;
-                  if (!current || !r.desktops.includes(current)) return r.desktops[0];
-                  return current;
+                setLoaded(true);
+                setInfo((prev) => (sameInfo(prev, r) ? prev : r));
+                setDesktop((cur) => {
+                  if (!r || !r.desktops.length) return '';
+                  return cur && r.desktops.includes(cur) ? cur : r.desktops[0];
                 });
               });
             };
             refresh();
-            // Desktops are created/closed by agent tools while the panel is
-            // open; poll the list so a new desktop shows up without a manual
-            // refresh.
             const timer = setInterval(refresh, 3000);
             return () => {
               cancel = true;
               clearInterval(timer);
             };
-          }, [open, reprobe]);
+          }, [nonce]);
 
+          const port = info && info.port;
           useEffect(() => {
-            if (!open || !info || !desktop) return undefined;
-            const el = stageRef.current;
+            if (!port || !desktop) return undefined;
+            const el = hostRef.current;
             if (!el) return undefined;
-            const base = frameBase(info.port);
+            const base = frameBase(port);
             const panel = new VDesktopPanel(el, {
               desktop,
               frameUrl: `${base}/vdesk/frame`,
               inputUrl: `${base}/vdesk/input`,
-              scaleMode: 'contain',
               info,
+              scaleMode: 'contain',
+              onClosed: () => {
+                setDesktop('');
+                setNonce((n) => n + 1);
+              },
             });
             panel.start();
             return () => panel.destroy();
-          }, [open, info, desktop]);
+          }, [port, desktop]);
 
-          useEffect(() => {
-            if (!open) return undefined;
-            const handle = panelRef.current;
-            if (!handle) return undefined;
-            let dragging = false;
-            let sx = 0;
-            let sy = 0;
-            let sw = 0;
-            let sh = 0;
-            const onDown = (e) => {
-              dragging = true;
-              sx = e.clientX;
-              sy = e.clientY;
-              sw = handle.offsetWidth;
-              sh = handle.offsetHeight;
-              try {
-                handle.setPointerCapture(e.pointerId);
-              } catch {}
-              e.preventDefault();
-              e.stopPropagation();
-            };
-            const onMove = (e) => {
-              if (!dragging) return;
-              const vw = window.innerWidth;
-              const vh = window.innerHeight;
-              const w = Math.max(240, Math.min(sw - (e.clientX - sx), vw - 32));
-              const h = Math.max(160, Math.min(sh - (e.clientY - sy), vh - 88));
-              handle.style.width = `${w}px`;
-              handle.style.height = `${h}px`;
-            };
-            const onUp = (e) => {
-              dragging = false;
-              try {
-                handle.releasePointerCapture(e.pointerId);
-              } catch {}
-            };
-            const grip = handle.querySelector('[data-grip]');
-            if (!grip) return undefined;
-            grip.addEventListener('pointerdown', onDown);
-            grip.addEventListener('pointermove', onMove);
-            grip.addEventListener('pointerup', onUp);
-            grip.addEventListener('pointercancel', onUp);
-            return () => {
-              grip.removeEventListener('pointerdown', onDown);
-              grip.removeEventListener('pointermove', onMove);
-              grip.removeEventListener('pointerup', onUp);
-              grip.removeEventListener('pointercancel', onUp);
-            };
-          }, [open]);
+          if (!port || !desktop) {
+            return h(VDeskEmpty, {
+              loaded,
+              info,
+              onRefresh: () => setNonce((n) => n + 1),
+            });
+          }
+          return h('div', {
+            ref: hostRef,
+            style: {
+              position: 'relative',
+              display: 'flex',
+              flexDirection: 'column',
+              height: '100%',
+              width: '100%',
+              minHeight: 0,
+              overflow: 'hidden',
+            },
+          });
+        }
 
-          return h(
-            'div',
-            { style: { position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 2147483000 } },
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setOpen((o) => !o),
-                style: {
-                  position: 'fixed',
-                  right: 24,
-                  bottom: 24,
-                  pointerEvents: 'auto',
-                  padding: '8px 14px',
-                  background: '#1b1b1b',
-                  color: '#ddd',
-                  border: '1px solid #444',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  font: '13px/1.4 system-ui',
-                },
+        function VDeskEmpty(props) {
+          const info = props.info;
+          const v = (info && info.version) || {};
+          const rows = [];
+          rows.push(h('div', {
+            key: 'title',
+            style: {
+              font: '15px/1.4 system-ui',
+              color: 'var(--dsw-alias-label-primary)',
+              letterSpacing: '.02em',
+            },
+          }, '映幕'));
+          rows.push(h('div', {
+            key: 'hint',
+            style: { color: 'var(--dsw-alias-label-secondary)', font: '12px system-ui' },
+          }, props.loaded ? '还没有虚拟桌面' : '正在查找帧服务…'));
+          if (props.loaded) {
+            rows.push(h('div', {
+              key: 'cmd',
+              style: {
+                font: '11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace',
+                color: 'var(--dsw-alias-label-secondary)',
+                background: 'var(--dsw-alias-bg-layer-1)',
+                border: '1px solid var(--dsw-alias-border-l1)',
+                borderRadius: 6,
+                padding: '6px 10px',
+                maxWidth: 560,
+                whiteSpace: 'pre-wrap',
+                textAlign: 'center',
               },
-              `🖥 ${t('toggle')}`,
-            ),
-            open &&
-              h(
-                'div',
-                {
-                  ref: panelRef,
-                  style: {
-                    position: 'fixed',
-                    right: 24,
-                    bottom: 64,
-                    width: 720,
-                    height: 480,
-                    overflow: 'hidden',
-                    border: '1px solid #444',
-                    background: '#111',
-                    pointerEvents: 'auto',
-                    display: 'flex',
-                    flexDirection: 'column',
-                  },
-                },
-                h(
-                  'div',
-                  {
-                    style: {
-                      display: 'flex',
-                      gap: 8,
-                      alignItems: 'center',
-                      padding: '4px 6px',
-                      background: '#1b1b1b',
-                      borderBottom: '1px solid #333',
-                      color: '#ddd',
-                      font: '12px system-ui',
-                    },
-                  },
-                  info && info.desktops.length
-                    ? h(
-                        'select',
-                        {
-                          value: desktop,
-                          onChange: (e) => setDesktop(e.target.value),
-                          style: { background: '#222', color: '#ddd', border: '1px solid #444', borderRadius: 3, padding: '2px 4px' },
-                        },
-                        info.desktops.map((d) => h('option', { key: d, value: d }, d)),
-                      )
-                    : h('span', { style: { color: '#888' } }, t('noDesktop')),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => setReprobe((n) => n + 1),
-                      style: { background: '#333', color: '#eee', border: '1px solid #444', borderRadius: 3, padding: '2px 8px', cursor: 'pointer' },
-                    },
-                    '⟳',
-                  ),
-                  h('span', { style: { flex: 1 } }),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => setOpen(false),
-                      style: { background: '#333', color: '#eee', border: '1px solid #444', borderRadius: 3, padding: '2px 8px', cursor: 'pointer' },
-                    },
-                    '✕',
-                  ),
-                ),
-                h('div', {
-                  ref: rootRef,
-                  style: { flex: 1, minHeight: 0, minWidth: 0, position: 'relative', display: 'flex' },
-                }, h('div', {
-                  ref: stageRef,
-                  style: { flex: 1, minHeight: 0, minWidth: 0, position: 'relative' },
-                })),
-                h('div', {
-                  'data-grip': '1',
-                  style: {
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: 18,
-                    height: 18,
-                    cursor: 'nwse-resize',
-                    pointerEvents: 'auto',
-                    zIndex: 2147483647,
-                    background: 'linear-gradient(315deg, transparent 50%, #666 50%)',
-                  },
-                }),
-              ),
-          );
+            }, 'vdesk_desktop_create  name=dshv-demo  exe=C:\\Windows\\System32\\notepad.exe'));
+          }
+          rows.push(h('button', {
+            key: 'refresh',
+            type: 'button',
+            onClick: props.onRefresh,
+            style: {
+              background: 'var(--dsw-alias-bg-layer-2)',
+              color: 'var(--dsw-alias-label-primary)',
+              border: '1px solid var(--dsw-alias-border-l1)',
+              borderRadius: 6,
+              padding: '4px 12px',
+              cursor: 'pointer',
+              font: '12px system-ui',
+            },
+          }, '刷新'));
+          if (v.commit) {
+            rows.push(h('div', {
+              key: 'build',
+              style: {
+                font: '10px ui-monospace,SFMono-Regular,Consolas,monospace',
+                color: 'var(--dsw-alias-label-secondary)',
+                opacity: 0.8,
+              },
+            }, `帧服务 :${info.port} 构建 ${v.commit}`));
+          }
+          return h('div', {
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 12,
+              height: '100%',
+              width: '100%',
+              background: 'var(--dsw-alias-bg-base)',
+              padding: 16,
+              boxSizing: 'border-box',
+            },
+          }, rows);
         }
 
         return {
@@ -1198,20 +800,42 @@
           apply(ctx) {
             ctx.effect(() =>
               ctx.locale.register('vdesktop-go', {
-                zh: { toggle: '虚拟桌面', noDesktop: '（无虚拟桌面，可先用 vdesk_desktop_create 创建）' },
-                en: { toggle: 'Virtual Desktop', noDesktop: '(no virtual desktop; create one via vdesk_desktop_create)' },
+                zh: {
+                  'view.title': '映幕',
+                  'empty.title': '还没有虚拟桌面',
+                },
+                en: {
+                  'view.title': 'Screen',
+                  'empty.title': 'No virtual desktop yet',
+                },
               }),
             );
-            ctx.slots.inject('conversation.input.left', () =>
+            let t = (key) => (key === 'view.title' ? '映幕' : key);
+            try {
+              const bound = ctx.locale.bind('vdesktop-go');
+              if (typeof bound === 'function') t = bound;
+            } catch {
+              /* locale unavailable: keep the zh label */
+            }
+            // A dictionary registered inside ctx.effect may not be readable
+            // yet when the tab row first resolves the label; never show a raw
+            // key in that window.
+            const viewLabel = () => {
+              const value = t('view.title');
+              return value === 'view.title' ? '映幕' : value;
+            };
+            ctx.slots.inject('conversation.view', () =>
               ctx.slots.register(
-                { name: 'conversation.input.left', id: 'dsh-vdesktop-launcher', order: 10, locale: 'vdesktop-go' },
-                VDeskLauncher,
-              ),
-            );
-            ctx.slots.inject('shell.overlay', () =>
-              ctx.slots.register(
-                { name: 'shell.overlay', id: 'dsh-vdesktop-host', locale: 'vdesktop-go' },
-                VDeskHost,
+                {
+                  name: 'conversation.view',
+                  id: 'vdesk-screen',
+                  // After Chat (0) and Trajectory (10): a page of its own to the
+                  // right of Trajectory, not a popup over the conversation.
+                  order: 100,
+                  locale: 'vdesktop-go',
+                  label: () => viewLabel(),
+                },
+                VDeskPage,
               ),
             );
           },
