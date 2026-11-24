@@ -108,6 +108,8 @@ try {
   const vj = va.json;
   record('version.endpoint', vj.ok === true && Array.isArray(vj.desktops),
     `port=${vj.port} pid=${vj.pid} key=${vj.instanceKey} commit=${vj.commit} buildTime=${vj.buildTime}`);
+  record('version.pid-match', vj.pid === a.proc.pid,
+    `version.pid=${vj.pid} spawned=${a.proc.pid}`);
   record('version.build-identity', typeof vj.commit === 'string' && vj.commit.length > 0 && Number(vj.buildTime) > 0,
     `commit=${vj.commit} builtAt=${vj.builtAt} go=${vj.goVersion}`);
   record('version.headers', va.headers.get('x-build') === vj.commit &&

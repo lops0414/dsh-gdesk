@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -79,14 +80,79 @@ type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*Session
 	primary  map[uint32]bool
+	// pinned are handles whose CloseDesktop returned ERROR_BUSY (another
+	// process still had threads on that desktop). A long-lived sidecar that
+	// leaked one would keep an orphan desktop alive forever, so they are
+	// retried periodically instead of being dropped.
+	pinned []pinnedDesktop
+}
+
+type pinnedDesktop struct {
+	name string
+	h    windows.Handle
 }
 
 // NewManager creates an empty session manager.
 func NewManager() *Manager {
-	return &Manager{
+	m := &Manager{
 		sessions: map[string]*Session{},
 		primary:  primaryShellPIDs(),
 	}
+	go m.reapLoop(10 * time.Second)
+	return m
+}
+
+// reapLoop releases pinned desktop handles once the conflicting process is
+// gone. Without it a BUSY CloseDesktop in the long-lived RPC sidecar pins the
+// desktop for the rest of the session (observed: sweeps kept reporting it).
+func (m *Manager) reapLoop(every time.Duration) {
+	for range time.Tick(every) {
+		if names := m.ReapPinned(); len(names) > 0 {
+			log.Printf("[dshv] released pinned desktop handle(s): %v", names)
+		}
+	}
+}
+
+// ReapPinned retries every pinned handle and returns the names it released.
+func (m *Manager) ReapPinned() []string {
+	m.mu.Lock()
+	list := m.pinned
+	m.pinned = nil
+	m.mu.Unlock()
+
+	var still []pinnedDesktop
+	var released []string
+	for _, p := range list {
+		if err := win32.CloseDesktopEx(p.h); err == nil {
+			released = append(released, p.name)
+		} else {
+			still = append(still, p)
+		}
+	}
+	if len(still) > 0 {
+		m.mu.Lock()
+		m.pinned = append(m.pinned, still...)
+		m.mu.Unlock()
+	}
+	return released
+}
+
+// closeDesktopRetry closes h, retrying up to attempts*100ms, and pins the
+// handle when it stays busy so a later reap can release it.
+func (m *Manager) closeDesktopRetry(h windows.Handle, name string, attempts int) bool {
+	if h == 0 {
+		return true
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := win32.CloseDesktopEx(h); err == nil {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	m.mu.Lock()
+	m.pinned = append(m.pinned, pinnedDesktop{name: name, h: h})
+	m.mu.Unlock()
+	return false
 }
 
 // Ensure returns the cached session or opens the desktop by name.
@@ -177,6 +243,7 @@ func (m *Manager) Create(name, exe, args string, withShell bool) (map[string]any
 
 // Close stops workers, kills desktop processes and closes the desktop.
 func (m *Manager) Close(name string) (map[string]any, error) {
+	m.ReapPinned()
 	m.mu.Lock()
 	s := m.sessions[name]
 	delete(m.sessions, name)
@@ -220,15 +287,7 @@ func (m *Manager) Close(name string) (map[string]any, error) {
 	// A terminated process needs a moment to release its desktop windows.
 	time.Sleep(300 * time.Millisecond)
 
-
-	var closeErr error
-	for attempt := 0; attempt < 30; attempt++ {
-		closeErr = win32.CloseDesktopEx(h)
-		if closeErr == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	m.closeDesktopRetry(h, name, 30)
 	// Verify without leaking a handle: OpenDesktop creates a new reference,
 	// so it must be closed again immediately.
 	for attempt := 0; attempt < 3; attempt++ {
@@ -262,6 +321,7 @@ func (m *Manager) List() (map[string]any, error) {
 
 // Sweep closes every dshv-* desktop, killing its processes first.
 func (m *Manager) Sweep() (map[string]any, error) {
+	m.ReapPinned()
 	all, err := win32.EnumDesktops(win32.GetProcessWindowStation())
 	if err != nil {
 		return nil, fmt.Errorf("enumerate_desktops failed: %w", err)
@@ -313,12 +373,9 @@ func (m *Manager) Sweep() (map[string]any, error) {
 				winproc.TerminatePIDs(pids)
 				winproc.WaitExited(pids, 1500*time.Millisecond)
 			}
-			for attempt := 0; attempt < 10; attempt++ {
-				if err := win32.CloseDesktopEx(h); err == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
+			// Shorter retry than Close: a desktop owned by another live sidecar
+			// legitimately stays busy, and its handle is pinned for the reaper.
+			m.closeDesktopRetry(h, name, 5)
 			probe := win32.OpenDesktop(name, win32.DesktopReadObjects)
 			if probe != 0 {
 				win32.CloseDesktop(probe)

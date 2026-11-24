@@ -21,8 +21,7 @@ const child = spawn(exe, ['--rpc', 'stdio', '--instance-key', 'smoke', '--frame-
   '--frame-port', String(port), '--frame-port-max', '8799'], {
   stdio: ['pipe', 'pipe', 'pipe'],
   windowsHide: true,
-});
-const pending = new Map();
+});const pending = new Map();
 let seq = 0;
 createInterface({ input: child.stdout }).on('line', (line) => {
   const t = line.trim();
@@ -57,6 +56,26 @@ const record = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${detail ?? ''}`);
 };
 
+// HTTP checks must hit THIS sidecar. Another instance (the plugin's own sidecar
+// usually owns 8790) would otherwise answer, and its session cache would keep
+// our test desktop's handle open so desktop.close could never succeed.
+async function resolvePort() {
+  for (let p = port; p <= 8799; p++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/vdesk/version`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(1000),
+      });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j.pid === child.pid) return p;
+    } catch {
+      /* next port */
+    }
+  }
+  throw new Error(`no frame server owned by pid ${child.pid}`);
+}
+
 const name = `dshv-node-${Date.now() % 1e6}`;
 let created = false;
 try {
@@ -83,7 +102,8 @@ try {
   record('capture.zoom', zoom.width === 640 && zoom.height === 400,
     `${zoom.width}x${zoom.height}`);
 
-  const frameUrl = `http://127.0.0.1:${port}/vdesk/frame?desktop=${encodeURIComponent(name)}&channel=desktop`;
+  const framePort = await resolvePort();
+  const frameUrl = `http://127.0.0.1:${framePort}/vdesk/frame?desktop=${encodeURIComponent(name)}&channel=desktop`;
   const frame = await fetch(frameUrl);
   const fw = parseInt(frame.headers.get('x-frame-width') || '0', 10);
   const fh = parseInt(frame.headers.get('x-frame-height') || '0', 10);
@@ -91,10 +111,10 @@ try {
   const sh = parseInt(frame.headers.get('x-source-height') || '0', 10);
   writeFileSync(join(outDir, '03-frame.png'), Buffer.from(await frame.arrayBuffer()));
   record('panel.frame', frame.status === 200 && fw > 0 && fh > 0,
-    `status=${frame.status} frame=${fw}x${fh} src=${sw}x${sh}`);
+    `status=${frame.status} port=${framePort} frame=${fw}x${fh} src=${sw}x${sh}`);
 
   const before = (await call('input.read_text', { desktop: name })).text;
-  const clickResp = await fetch(`http://127.0.0.1:${port}/vdesk/input`, {
+  const clickResp = await fetch(`http://127.0.0.1:${framePort}/vdesk/input`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
