@@ -79,7 +79,9 @@ async function resolvePort() {
 const name = `dshv-node-${Date.now() % 1e6}`;
 let created = false;
 try {
-  await call('desktop.sweep');
+  // No global desktop.sweep here: it would kill every dshv-* desktop, including
+  // a demo the user is watching. Tests use unique names and close their own
+  // desktop; orphan cleanup belongs to `dshv-desktop.exe --sweep`.
   const create = await call('desktop.create', { name, exe: testGui, withShell: false });
   created = true;
   record('desktop.create', create.windowReady === true,

@@ -49,7 +49,8 @@ const step = (name, ok, detail) => {
 
 let created = false;
 try {
-  await call('desktop.sweep');
+  // No global sweep: it would destroy the demo desktop the user may be
+  // watching. This test creates and closes its own dshv-notepad-* desktop.
   const c = await call('desktop.create', { name, exe: 'C:\\Windows\\System32\\notepad.exe', withShell: false });
   created = true;
   report.pid = c.pid;
