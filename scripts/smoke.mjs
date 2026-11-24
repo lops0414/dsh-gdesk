@@ -17,7 +17,7 @@ if (!existsSync(exe)) throw new Error(`missing sidecar: ${exe}`);
 if (!existsSync(testGui)) throw new Error(`missing testgui: ${testGui}`);
 
 const port = 8790;
-const child = spawn(exe, ['--rpc', 'stdio', '--frame-host', '127.0.0.1',
+const child = spawn(exe, ['--rpc', 'stdio', '--instance-key', 'smoke', '--frame-host', '127.0.0.1',
   '--frame-port', String(port), '--frame-port-max', '8799'], {
   stdio: ['pipe', 'pipe', 'pipe'],
   windowsHide: true,

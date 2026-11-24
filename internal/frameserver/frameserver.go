@@ -17,32 +17,39 @@ import (
 	"sync"
 	"time"
 
+	"dsh-vdesktop-go/internal/buildinfo"
 	"dsh-vdesktop-go/internal/desktop"
 )
 
 // Options configures the frame server.
 type Options struct {
-	Host       string // "" = all interfaces (upstream parity), "127.0.0.1" = loopback
-	Port       int
-	PortMax    int
-	FrameDir   string
+	Host        string // "" = all interfaces (upstream parity), "127.0.0.1" = loopback
+	Port        int
+	PortMax     int
+	FrameDir    string
 	MaxLongEdge int
+	// InstanceKey is the single-instance key this sidecar owns; it is echoed by
+	// /vdesk/version so the panel can log which sidecar it talks to.
+	InstanceKey string
 }
 
 // Server is a running frame data plane.
 type Server struct {
-	srv      *http.Server
-	port     int
-	mgr      *desktop.Manager
-	frameDir string
-	maxEdge  int
-	captureMu sync.Mutex
+	srv         *http.Server
+	port        int
+	mgr         *desktop.Manager
+	frameDir    string
+	maxEdge     int
+	instanceKey string
+	startedAt   time.Time
+	captureMu   sync.Mutex
 }
 
 var exposeHeaders = strings.Join([]string{
 	"X-Frame-Width", "X-Frame-Height", "X-Source-Width", "X-Source-Height",
 	"X-Channel", "X-Total-Ms", "X-Black", "X-Black-Reason",
 	"X-Cursor-X", "X-Cursor-Y", "X-Cursor-Visible",
+	"X-Build", "X-Build-Time", "X-Version", "X-Instance-Key",
 }, ", ")
 
 // Start binds the first free port in [Port, PortMax] and serves in background.
@@ -62,7 +69,8 @@ func Start(opts Options, mgr *desktop.Manager) (*Server, error) {
 	if err := os.MkdirAll(opts.FrameDir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Server{mgr: mgr, frameDir: opts.FrameDir, maxEdge: opts.MaxLongEdge}
+	s := &Server{mgr: mgr, frameDir: opts.FrameDir, maxEdge: opts.MaxLongEdge,
+		instanceKey: opts.InstanceKey, startedAt: time.Now()}
 	var ln net.Listener
 	var lastErr error
 	for port := opts.Port; port <= opts.PortMax; port++ {
@@ -112,6 +120,15 @@ func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	s.cors(w, r)
+	// Build identity on every response: the panel uses it to tell a stale
+	// sidecar from the one this build shipped.
+	h := w.Header()
+	h.Set("X-Version", buildinfo.Version)
+	h.Set("X-Build", buildinfo.Commit)
+	h.Set("X-Build-Time", strconv.FormatInt(buildinfo.Unix(), 10))
+	if s.instanceKey != "" {
+		h.Set("X-Instance-Key", s.instanceKey)
+	}
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
@@ -121,6 +138,8 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/version":
+		s.handleVersion(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/desktops":
 		s.handleDesktops(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/vdesk/frame":
@@ -161,6 +180,38 @@ func readBody(r *http.Request) (map[string]any, error) {
 		return nil, err
 	}
 	return params, nil
+}
+
+// handleVersion reports the build, process and instance identity of this data
+// plane. The panel probes it on every port so it can prefer the newest build
+// instead of the first responder (the old-binary hazard from the handoff doc).
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	desktops := []string{}
+	count := 0
+	if res, err := s.mgr.List(); err == nil {
+		if list, ok := res["desktops"].([]string); ok {
+			desktops = list
+		}
+		if n, ok := res["count"].(int); ok {
+			count = n
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"name":         "dshv-desktop",
+		"version":      buildinfo.Version,
+		"commit":       buildinfo.Commit,
+		"buildTime":    buildinfo.Unix(),
+		"builtAt":      buildinfo.BuiltAt,
+		"goVersion":    buildinfo.GoVersion(),
+		"pid":          os.Getpid(),
+		"port":         s.port,
+		"instanceKey":  s.instanceKey,
+		"startedAt":    s.startedAt.UTC().Format(time.RFC3339),
+		"uptimeMs":     time.Since(s.startedAt).Milliseconds(),
+		"desktops":     desktops,
+		"desktopCount": count,
+	})
 }
 
 func (s *Server) handleDesktops(w http.ResponseWriter, r *http.Request) {

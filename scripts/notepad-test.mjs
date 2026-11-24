@@ -14,7 +14,7 @@ const port = 8792;
 const name = `dshv-notepad-${Date.now() % 1e6}`;
 const text = '虚拟桌面文本输入测试'.repeat(20).slice(0, 100);
 
-const child = spawn(exe, ['--rpc', 'stdio', '--frame-host', '127.0.0.1',
+const child = spawn(exe, ['--rpc', 'stdio', '--instance-key', 'notepad', '--frame-host', '127.0.0.1',
   '--frame-port', String(port), '--frame-port-max', '8799'], {
   stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
 });

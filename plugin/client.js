@@ -23,26 +23,65 @@
     return `http://${host}:${port}`;
   }
 
-  async function probeFrameServer() {
-    for (const port of PORTS) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 1500);
-      try {
-        const r = await fetch(`${frameBase(port)}/vdesk/desktops`, {
-          cache: 'no-store',
-          signal: ctrl.signal,
-        });
-        if (!r.ok) continue;
-        const j = await r.json();
-        return { port, desktops: Array.isArray(j.desktops) ? j.desktops : [] };
-      } catch {
-        /* try next port */
-      } finally {
-        clearTimeout(timer);
-      }
+  function fetchJSON(url, ms) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    return fetch(url, { cache: 'no-store', signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .finally(() => clearTimeout(timer));
+  }
+
+  // Probe every port and ask each responder for its build identity, then pick
+  // the newest build. First-responder-wins would let a stale binary on 8790
+  // serve the panel while the current build listens on 8791.
+  async function probePort(port) {
+    const base = frameBase(port);
+    const v = await fetchJSON(`${base}/vdesk/version`, 1200).catch(() => null);
+    if (v && Array.isArray(v.desktops)) {
+      return {
+        port,
+        desktops: v.desktops,
+        version: {
+          version: v.version || '',
+          commit: v.commit || '',
+          buildTime: Number(v.buildTime) || 0,
+          builtAt: v.builtAt || '',
+          pid: v.pid || 0,
+          instanceKey: v.instanceKey || '',
+        },
+      };
     }
+    // Sidecars from before the version handshake have no /vdesk/version.
+    const d = await fetchJSON(`${base}/vdesk/desktops`, 1200).catch(() => null);
+    if (d && Array.isArray(d.desktops)) return { port, desktops: d.desktops, version: null };
     return null;
   }
+
+  async function probeFrameServers() {
+    const found = (await Promise.all(PORTS.map((p) => probePort(p)))).filter(Boolean);
+    if (!found.length) return null;
+    found.sort(
+      (a, b) => (b.version?.buildTime || 0) - (a.version?.buildTime || 0) || a.port - b.port,
+    );
+    const chosen = found[0];
+    const instances = found.map((f) => ({
+      port: f.port,
+      commit: f.version?.commit || 'unknown',
+      buildTime: f.version?.buildTime || 0,
+      instanceKey: f.version?.instanceKey || '',
+      pid: f.version?.pid || 0,
+    }));
+    return {
+      port: chosen.port,
+      desktops: chosen.desktops,
+      version: chosen.version,
+      instances,
+      mixed: instances.length > 1,
+    };
+  }
+
+  // Kept as the thin entry point used by the code below.
+  const probeFrameServer = probeFrameServers;
 
   class VDesktopPanel {
     constructor(root, opts) {
@@ -66,6 +105,7 @@
       this._lastMove = 0;
       this._busy = false;
       this._build();
+      this._showIdentity();
     }
 
     _el(tag, css, text) {
@@ -97,7 +137,8 @@
       this.hideBtn.onclick = () => {
         if (typeof this.opts.onClose === 'function') this.opts.onClose();
       };
-      header.append(this.select, this.refreshBtn, this.spacer, this.closeBtn, this.hideBtn);
+      this.instTag = this._el('span', 'color:var(--dsw-alias-label-secondary);font:10px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap;opacity:.85');
+      header.append(this.select, this.refreshBtn, this.instTag, this.spacer, this.closeBtn, this.hideBtn);
 
       const stage = this._el('div', 'position:relative;flex:1 1 auto;min-height:0;overflow:hidden');
       this.canvas = this._el('canvas', 'position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair');
@@ -153,6 +194,21 @@
 
     status(msg) {
       this.frameStatus.textContent = msg;
+    }
+
+    // Build badge: which build/port the canvas is actually talking to, plus a
+    // visible warning when several sidecars answer (stale-binary hazard).
+    _showIdentity() {
+      const info = this.opts.info || {};
+      const v = info.version || {};
+      const commit = v.commit ? String(v.commit).slice(0, 12) : 'legacy';
+      const base = `${commit} :${info.port ?? '?'}`;
+      this.instTag.textContent = info.mixed ? `⚠ ${base} ×${info.instances.length}` : base;
+      this.instTag.title = info.mixed
+        ? `检测到 ${info.instances.length} 个帧服务实例（已连接最新构建）：\n` +
+          info.instances.map((i) => `:${i.port} ${i.commit} pid=${i.pid}`).join('\n')
+        : `帧服务 :${info.port ?? '?'} 构建 ${v.commit || '未知'}${v.builtAt ? ` (${v.builtAt})` : ''}`;
+      if (info.mixed) this.instTag.style.color = '#e6a23c';
     }
 
     async refreshDesktops() {
@@ -721,10 +777,12 @@
               probeFrameServer().then((r) => {
                 if (cancel || !r) return;
                 const prev = vdeskStore.info;
+                const sig = (x) => (x.instances || []).map((i) => `${i.port}:${i.commit}`).join('|');
                 const changed =
                   !prev ||
                   prev.port !== r.port ||
-                  prev.desktops.join('|') !== r.desktops.join('|');
+                  prev.desktops.join('|') !== r.desktops.join('|') ||
+                  sig(prev) !== sig(r);
                 // Identity-stable info: replacing it every poll would re-run
                 // the panel effect below and remount the panel (white flash).
                 if (changed) vdeskSet({ info: r });
@@ -753,6 +811,7 @@
               frameUrl: `${base}/vdesk/frame`,
               inputUrl: `${base}/vdesk/input`,
               scaleMode: 'contain',
+              info: s.info,
               onClose: () => vdeskSet({ open: false, dismissed: true }),
             });
             panel.start();
@@ -965,6 +1024,7 @@
               frameUrl: `${base}/vdesk/frame`,
               inputUrl: `${base}/vdesk/input`,
               scaleMode: 'contain',
+              info,
             });
             panel.start();
             return () => panel.destroy();

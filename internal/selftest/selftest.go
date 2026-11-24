@@ -186,6 +186,7 @@ func Run(mgr *desktop.Manager, opts Options) (int, error) {
 	fsrv, err := frameserver.Start(frameserver.Options{
 		Host: opts.FrameHost, Port: 8790, PortMax: 8799,
 		FrameDir: filepath.Join(opts.OutDir, "frames"),
+		InstanceKey: "selftest",
 	}, mgr)
 	panelOK := false
 	panelDetail := ""

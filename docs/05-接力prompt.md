@@ -14,15 +14,17 @@ github.com/jafewff/dsh-vdesktop 1:1 复刻成「Go sidecar + 最小 JS 壳 + DSH
 旧仓库只读克隆在 upstream-dsh-vdesktop\（已 gitignore），仅用于逐行对照，不要改它。
 
 【第 1 步：确认基线】
-- git status 必须干净（最新提交 f427a09「docs: 新增交接文档」）。
+- git status 必须干净（最新提交用 git log -1 看，不要依赖文档里的哈希）。
 - plugin/bin/dshv-desktop.exe 不在版本库里，克隆/换机后必须先构建：
   Get-Process dshv-desktop -ErrorAction SilentlyContinue | Stop-Process -Force
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
-- 跑三条自测确认基线（缺一条都不算接手完成）：
-  .\build\dshv-desktop.exe --selftest --selftest-exe (Resolve-Path .\build\dshv-testgui.exe).Path --selftest-out .selftest\clean2   → 期望 10/10, exit 0
+- 跑四条自测确认基线（缺一条都不算接手完成）：
+  .\plugin\bin\dshv-desktop.exe --selftest --selftest-exe (Resolve-Path .\build\dshv-testgui.exe).Path --selftest-out .selftest\clean2   → 期望 10/10, exit 0
   node scripts\smoke.mjs        → 期望 8/8
   node scripts\notepad-test.mjs → 期望 6/6，读回 100 个汉字
-- 把三条结果贴给我（关键数字 + 失败项的原文），然后再问我要做什么。
+  node scripts\instance-test.mjs → 期望 8/8（单实例锁 + /vdesk/version 握手）
+- 二进制一律用 plugin\bin\dshv-desktop.exe；build\ 下只有 dshv-testgui.exe（别再用 build\dshv-desktop.exe）。
+- 把四条结果贴给我（关键数字 + 失败项的原文），然后再问我要做什么。
 
 【不可协商的约束（用户已经拍板，不要再问）】
 - Win32 桌面/进程/截图/输入/状态/协议全部在 Go；JS 只做零逻辑转发与 UI，不得出现桌面或窗口逻辑。

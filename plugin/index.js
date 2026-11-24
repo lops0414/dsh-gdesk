@@ -18,6 +18,10 @@ const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const defaultConfig = {
   sidecarPath: here('./bin/dshv-desktop.exe'),
   sidecarArgs: ['--rpc', 'stdio'],
+  // One sidecar per instance key: a second one with the same key exits 75
+  // instead of racing the first for ports/desktops. Give a second DSH profile
+  // its own key to run both.
+  instanceKey: 'plugin',
   callTimeoutMs: 60000,
   frameHost: '127.0.0.1',
   framePort: 8790,
@@ -43,6 +47,7 @@ class StdioRpc {
     this.starting = new Promise((resolve, reject) => {
       const args = [
         ...this.opts.args,
+        '--instance-key', String(this.opts.instanceKey ?? 'plugin'),
         '--frame-host', String(this.opts.frameHost),
         '--frame-port', String(this.opts.framePort),
         '--frame-port-max', String(this.opts.framePortMax),
@@ -63,9 +68,12 @@ class StdioRpc {
       });
       proc.once('exit', (code, signal) => {
         this.proc = null;
+        const hint = code === 75
+          ? ' (single-instance conflict: another dshv-desktop holds this instanceKey; close it or set a distinct instanceKey)'
+          : '';
         for (const [id, p] of this.pending) {
           clearTimeout(p.timer);
-          p.reject(new Error(`sidecar exited code=${code} signal=${signal}`));
+          p.reject(new Error(`sidecar exited code=${code} signal=${signal}${hint}`));
           this.pending.delete(id);
         }
       });
@@ -312,6 +320,7 @@ export function apply(ctx, raw = {}) {
   const rpc = new StdioRpc({
     command: cfg.sidecarPath,
     args: cfg.sidecarArgs,
+    instanceKey: cfg.instanceKey,
     callTimeoutMs: cfg.callTimeoutMs,
     frameHost: cfg.frameHost,
     framePort: cfg.framePort,
@@ -342,5 +351,5 @@ export function apply(ctx, raw = {}) {
     await rpc.stop();
   });
 
-  ctx.logger?.info?.(`[dsh-vdesktop-go] sidecar=${cfg.sidecarPath} frame=${cfg.frameHost}:${cfg.framePort}`);
+  ctx.logger?.info?.(`[dsh-vdesktop-go] sidecar=${cfg.sidecarPath} instance=${cfg.instanceKey} frame=${cfg.frameHost}:${cfg.framePort}`);
 }

@@ -23,8 +23,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 产物：
 
-- `plugin/bin/dshv-desktop.exe` —— Go sidecar（8 MB，静态）
+- `plugin/bin/dshv-desktop.exe` —— Go sidecar（8 MB，静态，注入 `commit/buildTime`）
 - `build/dshv-testgui.exe` —— 端到端用的 Win32 测试程序（EDIT + BUTTON + STATIC）
+
+> 注意：`build/` 下**只有** `dshv-testgui.exe`，没有 `dshv-desktop.exe`。所有自测、演示、手工命令
+> 都直接用 `plugin\bin\dshv-desktop.exe`，避免踩到残留的旧二进制。
 
 ## 安装到 DSH
 
@@ -42,20 +45,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 - Agent 侧：`vdesk_desktop_create` → `vdesk_screenshot` / `vdesk_click` / `vdesk_type` / `vdesk_read_text` / `vdesk_zoom` → `vdesk_desktop_close`；孤儿桌面用 `vdesk_orphan_sweep`。
 - 面板侧：选择桌面 → 实时帧（1280 长边、PNG、200ms 轮询）→ 点击即真实输入（帧坐标映射为桌面坐标后 `PostMessage`）→ 底部输入栏可追加写入。
+- 单实例：sidecar 按 `--instance-key`（插件默认 `plugin`）持有命名互斥量，重复实例等待 3s 后以退出码 75 退出；
+  `GET /vdesk/version` 返回 `commit/buildTime/pid/port/instanceKey`，面板探测 8790–8799 后**按构建时间挑最新实例**，
+  并在标题栏显示 `commit :port`（多实例时显示 `⚠ … ×N`）。
 
 ## 自测
 
 ```powershell
 # Go 端到端（10 步）
-.\build\dshv-desktop.exe --selftest `
+.\plugin\bin\dshv-desktop.exe --selftest `
     --selftest-exe (Resolve-Path .\build\dshv-testgui.exe).Path `
     --selftest-out .selftest\clean2
 
 # 打包二进制 + 面板端点（8 项）
 node scripts\smoke.mjs
 
+# Windows 11 记事本 100 汉字（6 项）
+node scripts\notepad-test.mjs
+
+# 单实例锁 + /vdesk/version 握手（8 项）
+node scripts\instance-test.mjs
+
 # 清理孤儿桌面
-.\build\dshv-desktop.exe --sweep
+.\plugin\bin\dshv-desktop.exe --sweep
 ```
 
 ## 目录
@@ -84,7 +96,9 @@ scripts/              build.ps1、smoke.mjs
 - 去掉 SendInput 级（隐藏桌面恒失败，且按红线禁止）；
 - 心跳窗改为每桌面一个可杀死的子进程（这样 `CloseDesktop` 才能稳定成功）；
 - 帧服务默认绑 `127.0.0.1`（原版 0.0.0.0，无鉴权）；
-- 任务栏按钮表可配置，默认值与原版一致。
+- 任务栏按钮表可配置，默认值与原版一致；
+- 新增单实例锁与 `/vdesk/version` 构建握手（原版没有；用于避免面板连到旧二进制），
+  面板据此在 8790–8799 中选择**构建最新**的实例。
 
 ## License
 

@@ -12,7 +12,7 @@ const name = process.env.DEMO_NAME || 'dshv-demo';
 const port = Number(process.env.DEMO_PORT || 8793);
 const text = '虚拟桌面文本输入测试'.repeat(10); // 100 chars
 
-const child = spawn(exe, ['--rpc', 'stdio', '--frame-host', '127.0.0.1',
+const child = spawn(exe, ['--rpc', 'stdio', '--instance-key', 'demo', '--frame-host', '127.0.0.1',
   '--frame-port', String(port), '--frame-port-max', '8799'], {
   stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
 });
