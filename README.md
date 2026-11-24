@@ -6,6 +6,10 @@
 - TS/JS 只有零逻辑胶水：`plugin/index.js` 注册 12 个 `vdesk_*` 工具并转发 JSON-RPC，`plugin/client.js` 挂载 Web 面板；
 - 只依赖 Go 标准库 + `golang.org/x/sys/windows`；`CGO_ENABLED=0` 单 exe；无第三方 Win32 封装、无 Python。
 
+> **术语**：这里的“虚拟桌面”是 Win32 **`HDESK`**（`CreateDesktopW`，同一窗口站里的隐藏桌面），
+> **不是** Task View（Win+Ctrl+←/→）里的虚拟桌面。所以它不出现在任务视图，也不会被 DWM 合成；
+> 这正是 DXGI Desktop Duplication / WGC 抓不到它的原因（详见 [交接文档](docs/04-交接文档.md) §3.0、§5.1）。
+
 ## 文档
 
 - [原版功能清单](docs/00-原版功能清单.md)
